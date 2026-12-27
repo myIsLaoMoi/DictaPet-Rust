@@ -3,7 +3,15 @@ name: Windows release
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v*.*.*'
+    branches:
+      - 'release/v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag (e.g. v0.8.1)
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -14,9 +22,21 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
+      - name: Select an existing release tag
+        id: version
+        shell: pwsh
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:MANUAL_TAG } else { $env:GITHUB_REF_NAME.Split('/')[-1] }
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a vX.Y.Z tag' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+
       - name: Check out the tagged source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
           persist-credentials: false
 
       - name: Check the release version
@@ -27,7 +47,7 @@ jobs:
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE) { throw 'Could not read the package version' }
           $version = $metadata.packages[0].version
-          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Expected tag v$version" }
+          if ($env:RELEASE_TAG -cne "v$version") { throw "Expected tag v$version" }
 
       - name: Run tests
         run: cargo test --locked --release
@@ -39,7 +59,7 @@ jobs:
         shell: pwsh
         run: |
           $exe = Get-Item -LiteralPath target/release/DictaPet.exe
-          if ($exe.VersionInfo.ProductName -cne 'DictaPet' -or "v$($exe.VersionInfo.ProductVersion)" -cne $env:GITHUB_REF_NAME) {
+          if ($exe.VersionInfo.ProductName -cne 'DictaPet' -or "v$($exe.VersionInfo.ProductVersion)" -cne $env:RELEASE_TAG) {
             throw 'Unexpected Windows product name or version'
           }
           $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -55,4 +75,4 @@ jobs:
           语音识别需配置自己的 DeepSeek API Key，录音结束后会发送给 DeepSeek 转写，可能产生费用。
           DictaPet.exe.sha256 用于校验下载文件。
           '@
-          gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "DictaPet $env:GITHUB_REF_NAME · Windows x64" --notes "$notes" target/release/DictaPet.exe target/release/DictaPet.exe.sha256
+          gh release create "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "DictaPet $env:RELEASE_TAG · Windows x64" --notes "$notes" target/release/DictaPet.exe target/release/DictaPet.exe.sha256
