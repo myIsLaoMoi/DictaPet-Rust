@@ -1,0 +1,35 @@
+[package]
+name = "voicepet"
+version = "0.3.1"
+edition = "2024"
+description = "VoicePet 语音桌宠"
+build = "build.rs"
+
+[[bin]]
+name = "VoicePet"
+path = "src/main.rs"
+
+[features]
+offline-demo = []
+
+[dependencies]
+tiny-skia = "0.11.4"
+winreg = "0.56"
+cpal = "0.16"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "macros", "sync", "net", "process", "io-util"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["native-tls", "multipart"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security",
+  "Win32_Security_Credentials", "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading",
+  "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+] }
+
+[build-dependencies]
+tauri-winres = "0.3"
+
+[profile.release]
+strip = true
+codegen-units = 8

@@ -1,0 +1,1444 @@
+//! The UI thread owns every HWND and bitmap. Native callbacks only paint or
+//! enqueue commands; window state changes happen back in the message loop.
+use crate::{
+    draw::*,
+    session::{Event, Job},
+    store::{self, CopyRecord, Key, Prefs},
+    view::{
+        Action::{self, *},
+        Auth, Button, Layout, View,
+    },
+};
+use std::{
+    cell::RefCell,
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::Instant,
+};
+use tiny_skia::Pixmap;
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::*, Threading::*},
+    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+const COMMAND: u32 = WM_APP + 1;
+const QUIT: u32 = WM_APP + 2;
+const WAKE: u32 = WM_APP + 3;
+const SCREEN: u32 = WM_APP + 4;
+const CANCEL: u32 = WM_APP + 5;
+const ENTRY_CHANGED: u32 = WM_APP + 6;
+const KEY_INPUT: i32 = 2;
+const FAILURE: &str = "无法创建窗口或加载界面资源，请关闭其他程序后重试。";
+type Result<T> = std::result::Result<T, &'static str>;
+struct Frame {
+    hwnd: HWND,
+    bitmap: Surface,
+    buttons: Vec<Button>,
+}
+thread_local! {static FRAMES:RefCell<Vec<Frame>>=const{RefCell::new(Vec::new())};}
+fn action(hwnd: HWND, id: usize) -> Option<Action> {
+    FRAMES.with_borrow(|v| {
+        v.iter()
+            .find(|a| a.hwnd == hwnd)?
+            .buttons
+            .iter()
+            .find(|b| b.0 as usize == id)
+            .map(|b| b.0)
+    })
+}
+fn set_text(hwnd: HWND, s: &str) {
+    unsafe {
+        SetWindowTextW(hwnd, wide(s).as_ptr());
+    }
+}
+fn text(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = vec![0; GetWindowTextLengthW(hwnd).clamp(0, 262144) as usize + 1];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+}
+fn show(hwnd: HWND, on: bool) {
+    unsafe {
+        ShowWindow(hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+fn invalidate(h: HWND) {
+    unsafe {
+        InvalidateRect(h, null(), 0);
+    }
+}
+fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        GetCursorPos(&mut p);
+    }
+    p
+}
+fn window(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        GetWindowRect(h, &mut r);
+    }
+    r
+}
+fn work(p: POINT) -> RECT {
+    unsafe {
+        let mut m = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m) == 0 {
+            return RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            };
+        }
+        m.rcWork
+    }
+}
+fn clamp(p: POINT, w: i32, h: i32) -> POINT {
+    let area = work(p);
+    POINT {
+        x: p.x.clamp(area.left, (area.right - w).max(area.left)),
+        y: p.y.clamp(area.top, (area.bottom - h).max(area.top)),
+    }
+}
+fn pos(h: HWND, p: POINT, w: i32, height: i32, top: bool) {
+    unsafe {
+        SetWindowPos(
+            h,
+            if top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+            p.x,
+            p.y,
+            w,
+            height,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+fn round(h: HWND, w: i32, height: i32, r: i32) {
+    unsafe {
+        let region = CreateRoundRectRgn(0, 0, w + 1, height + 1, r * 2, r * 2);
+        if !region.is_null() && SetWindowRgn(h, region, 1) == 0 {
+            DeleteObject(region);
+        }
+    }
+}
+fn render(h: HWND, mut layout: Layout, k: f32, reset: bool) -> Result<()> {
+    let bitmap = layout.paint.finish().ok_or(FAILURE)?;
+    for Button(_, b, _) in &mut layout.buttons {
+        *b = b.map(|v| px(v, k))
+    }
+    unsafe {
+        if reset {
+            let mut child = GetWindow(h, GW_CHILD);
+            while !child.is_null() {
+                if GetDlgCtrlID(child) >= 10 {
+                    show(child, false)
+                }
+                child = GetWindow(child, GW_HWNDNEXT)
+            }
+        }
+        for &Button(id, [x, y, w, height], name) in &layout.buttons {
+            let mut btn = GetDlgItem(h, id as i32);
+            if btn.is_null() {
+                btn = CreateWindowExW(
+                    0,
+                    wide("BUTTON").as_ptr(),
+                    wide(name).as_ptr(),
+                    WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                    x,
+                    y,
+                    w,
+                    height,
+                    h,
+                    id as usize as HMENU,
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                if btn.is_null() {
+                    return Err(FAILURE);
+                }
+            }
+            if reset {
+                MoveWindow(btn, x, y, w, height, 0);
+                show(btn, true)
+            }
+            if text(btn) != name {
+                set_text(btn, name);
+            }
+            invalidate(btn);
+        }
+    }
+    FRAMES.with_borrow_mut(|v| {
+        v.retain(|f| f.hwnd != h);
+        v.push(Frame {
+            hwnd: h,
+            bitmap,
+            buttons: layout.buttons,
+        })
+    });
+    invalidate(h);
+    Ok(())
+}
+unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let mut r = RECT::default();
+                GetClientRect(h, &mut r);
+                FRAMES.with_borrow(|v| {
+                    if let Some(f) = v.iter().find(|f| f.hwnd == h) {
+                        f.bitmap.blit(dc, 0, 0, r.right, r.bottom)
+                    }
+                });
+                EndPaint(h, &ps);
+                0
+            }
+            WM_DRAWITEM if l != 0 => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                FRAMES.with_borrow(|frames| {
+                    if let Some(frame) = frames.iter().find(|f| f.hwnd == h)
+                        && let Some(Button(_, [x, y, width, height], _)) =
+                            frame.buttons.iter().find(|b| b.0 as u32 == item.CtlID)
+                    {
+                        frame.bitmap.blit(
+                            item.hDC,
+                            *x,
+                            *y - i32::from(item.itemState & ODS_SELECTED != 0),
+                            *width,
+                            *height,
+                        );
+                        if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0
+                        {
+                            let mut rect = item.rcItem;
+                            InflateRect(&mut rect, -4, -4);
+                            DrawFocusRect(item.hDC, &rect);
+                        }
+                    }
+                });
+                1
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let dc = w as HDC;
+                SetTextColor(dc, NAVY.swap_bytes() >> 8);
+                if l != 0 && GetDlgCtrlID(l as HWND) == KEY_INPUT {
+                    let color = 0xf8faff_u32.swap_bytes() >> 8;
+                    SetBkColor(dc, color);
+                    SetDCBrushColor(dc, color);
+                    return GetStockObject(DC_BRUSH) as _;
+                }
+                SetBkColor(dc, WHITE);
+                GetStockObject(WHITE_BRUSH) as _
+            }
+            WM_ERASEBKGND => 1,
+            WM_COMMAND if w & 0xffff == KEY_INPUT as usize && w >> 16 == EN_CHANGE as usize => {
+                PostMessageW(h, ENTRY_CHANGED, 0, 0);
+                0
+            }
+            WM_COMMAND if w >> 16 == 0 && w >= 10 => {
+                PostMessageW(h, COMMAND, w, 0);
+                0
+            }
+            WM_CLOSE => {
+                PostMessageW(h, QUIT, 0, 0);
+                0
+            }
+            WM_SIZE if w == SIZE_MINIMIZED as usize => {
+                PostMessageW(h, CANCEL, 0, 0);
+                0
+            }
+            WM_DISPLAYCHANGE => {
+                PostMessageW(h, SCREEN, 0, 0);
+                0
+            }
+            WM_ENDSESSION if w != 0 => {
+                PostQuitMessage(0);
+                0
+            }
+            WM_LBUTTONDOWN
+                if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED == 0
+                    && ((l >> 16) & 65535) < 90 =>
+            {
+                ReleaseCapture();
+                SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as _, 0);
+                0
+            }
+            _ => DefWindowProcW(h, m, w, l),
+        }
+    }
+}
+fn make(class: &[u16], title: &str, ex: u32, w: i32, height: i32) -> Result<HWND> {
+    unsafe {
+        let h = CreateWindowExW(
+            ex,
+            class.as_ptr(),
+            wide(title).as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN | WS_SYSMENU | WS_MINIMIZEBOX,
+            0,
+            0,
+            w,
+            height,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if h.is_null() {
+            return Err(FAILURE);
+        }
+        Ok(h)
+    }
+}
+fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, key: bool) -> Result<HWND> {
+    unsafe {
+        let [x, y, w, h] = b.map(|v| px(v, k));
+        let style = if key {
+            (ES_PASSWORD | ES_AUTOHSCROLL) as u32
+        } else {
+            (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL
+        };
+        let e = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD | WS_TABSTOP | style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            (if key { KEY_INPUT } else { 1 }) as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if e.is_null() {
+            return Err(FAILURE);
+        }
+        SendMessageW(e, WM_SETFONT, font as _, 1);
+        SendMessageW(e, EM_SETLIMITTEXT, if key { 1281 } else { 262144 }, 0);
+        if key {
+            SendMessageW(
+                e,
+                EM_SETCUEBANNER,
+                1,
+                wide("粘贴新的 API Key").as_ptr() as _,
+            );
+        }
+        Ok(e)
+    }
+}
+fn image(bytes: &[u8]) -> Result<Pixmap> {
+    Pixmap::decode_png(bytes).map_err(|_| FAILURE)
+}
+fn bg(bytes: &[u8], k: f32) -> Result<Pixmap> {
+    let mut c = Canvas::new(760, 528, k).ok_or(FAILURE)?;
+    c.img.fill(color(WHITE));
+    c.image(&image(bytes)?, [0, 0, 760, 528]);
+    Ok(c.img)
+}
+struct PetDrag {
+    start: POINT,
+    origin: POINT,
+    moved: bool,
+}
+type ProbeResult = std::result::Result<(), voicepet::Error>;
+struct Probe {
+    result: Receiver<ProbeResult>,
+    // Dropping the sender cancels the worker when the input or page changes.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+impl Probe {
+    fn start(key: String) -> std::io::Result<Self> {
+        let (tx, result) = mpsc::channel();
+        let (cancel, abort) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("voicepet-key-test".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async {
+                    tokio::select! {biased;
+                        _=abort=>{},
+                        reply=voicepet::test_connection(&key)=>{let _=tx.send(reply);}
+                    }
+                });
+            })?;
+        Ok(Self {
+            result,
+            _cancel: cancel,
+        })
+    }
+}
+fn entry_value(raw: &str) -> Result<&str> {
+    let key = raw.trim();
+    if !raw.is_empty() && voicepet::validate_key(key).is_err() {
+        return Err("请检查 API Key 的长度、空格和无效字符。");
+    }
+    Ok(key)
+}
+struct App {
+    home: HWND,
+    pet: HWND,
+    bubble: HWND,
+    entry: HWND,
+    editor: HWND,
+    font: HFONT,
+    k: f32,
+    backgrounds: [Pixmap; 2],
+    art: [Pixmap; 2],
+    v: View,
+    prefs: Prefs,
+    demo: bool,
+    hover: Option<Action>,
+    drag: Option<PetDrag>,
+    keys: Option<Receiver<Key>>,
+    probe: Option<Probe>,
+    job: Option<Job>,
+    begin: Option<Instant>,
+    processing: bool,
+    clipboard: Option<CopyRecord>,
+    error: bool,
+    info: String,
+    visible: bool,
+}
+impl App {
+    fn create(class: &[u16], demo: bool) -> Result<Self> {
+        unsafe {
+            let area = work(cursor());
+            let width = area.right - area.left;
+            let height = area.bottom - area.top;
+            let k = (GetDpiForSystem() as f32 / 96.)
+                .min((width - 18) as f32 / 760.)
+                .min((height - 18) as f32 / 528.)
+                .clamp(0.5, 3.);
+            let w = px(760, k);
+            let h = px(528, k);
+            let home = make(class, "VoicePet", WS_EX_APPWINDOW, w, h)?;
+            // Offline demo windows can be selected individually by UI test clients.
+            let float_style = if demo {
+                WS_EX_APPWINDOW
+            } else {
+                WS_EX_TOOLWINDOW
+            };
+            let pet = make(
+                &wide("VoicePet.TransparentSprite"),
+                "VoicePet · 点击录音，右键打开菜单",
+                WS_EX_LAYERED | float_style,
+                1,
+                1,
+            )?;
+            let bubble = make(
+                class,
+                "VoicePet · 识别结果",
+                float_style,
+                px(438, k),
+                px(205, k),
+            )?;
+            pos(
+                home,
+                POINT {
+                    x: area.left + (width - w) / 2,
+                    y: area.top + (height - h) / 2,
+                },
+                w,
+                h,
+                false,
+            );
+            round(home, w, h, px(24, k));
+            round(bubble, px(438, k), px(205, k), px(20, k));
+            let font = font(px(16, k), false);
+            let entry = edit(home, [62, 149, 460, 24], k, font, true)?;
+            let editor = edit(bubble, [25, 58, 386, 76], k, font, false)?;
+            let prefs = if demo {
+                Prefs::default()
+            } else {
+                Prefs::load()
+            };
+            let v = View {
+                draft: prefs,
+                ..Default::default()
+            };
+            let mut app = Self {
+                home,
+                pet,
+                bubble,
+                entry,
+                editor,
+                font,
+                k,
+                backgrounds: [
+                    bg(include_bytes!("../assets/home.png"), k)?,
+                    bg(include_bytes!("../assets/settings.png"), k)?,
+                ],
+                art: [
+                    image(include_bytes!("../assets/idle.png"))?,
+                    image(include_bytes!("../assets/speaking.png"))?,
+                ],
+                v,
+                prefs,
+                demo,
+                hover: None,
+                drag: None,
+                keys: None,
+                probe: None,
+                job: None,
+                begin: None,
+                processing: false,
+                clipboard: None,
+                error: false,
+                info: String::new(),
+                visible: false,
+            };
+            let (x, y) = if demo { None } else { store::position() }
+                .unwrap_or((area.right - px(240, k), area.bottom - px(222, k)));
+            app.move_pet(POINT { x, y });
+            app.check();
+            app.refresh(true)?;
+            ShowWindow(home, SW_SHOW);
+            SetForegroundWindow(home);
+            Ok(app)
+        }
+    }
+    fn timer(&self) {
+        unsafe {
+            if self.keys.is_some() || self.job.is_some() || self.probe.is_some() {
+                SetTimer(self.home, 1, 100, None);
+            } else {
+                KillTimer(self.home, 1);
+            }
+        }
+    }
+    fn check(&mut self) {
+        if self.demo {
+            self.v.key = Key::Demo;
+            self.v.notice = "离线演示模式 · 不调用麦克风，不联网，不保存设置。".into();
+            return;
+        }
+        let (send, rx) = mpsc::channel();
+        self.v.key = Key::Pending;
+        self.keys = Some(rx);
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = send.send(Key::check());
+        });
+        self.timer();
+    }
+    fn refresh(&self, reset: bool) -> Result<()> {
+        let ui = Layout::launcher(
+            &self.backgrounds[self.v.settings as usize],
+            self.k,
+            &self.v,
+            self.hover,
+        );
+        render(self.home, ui, self.k, reset)?;
+        if reset {
+            show(self.entry, self.v.settings)
+        }
+        Ok(())
+    }
+    fn dismiss(&mut self) {
+        show(self.bubble, false);
+        self.visible = false;
+        set_text(self.editor, "");
+        if let Some(record) = self.clipboard.take()
+            && !record.clear(self.home)
+        {
+            self.clipboard = Some(record);
+            self.v.notice = "剪贴板正在使用中，未能清理自动复制的内容。".into()
+        }
+    }
+    fn cancel(&mut self) {
+        self.stop_probe();
+        if self.job.take().is_some() {
+            self.v.notice = "已取消本次任务，后续结果将被丢弃。".into()
+        }
+        self.begin = None;
+        self.processing = false;
+        self.timer();
+        self.dismiss();
+    }
+    fn launcher(&mut self, settings: bool) -> Result<()> {
+        self.cancel();
+        self.drag = None;
+        self.v.settings = settings;
+        self.v.draft = self.prefs;
+        self.v.clear = false;
+        self.v.editing = false;
+        self.v.draft_auth = Auth::Unknown;
+        self.v.reveal = false;
+        self.v.good = false;
+        if self.demo && self.v.notice.is_empty() {
+            self.v.notice = "离线演示模式 · 不调用麦克风，不联网，不保存设置。".into();
+        }
+        self.hover = None;
+        show(self.pet, false);
+        unsafe {
+            set_text(self.entry, "");
+            SendMessageW(self.entry, EM_SETPASSWORDCHAR, 0x25cf, 0);
+            EnableWindow(self.entry, 1);
+            self.refresh(true)?;
+            ShowWindow(self.home, SW_RESTORE);
+            SetForegroundWindow(self.home);
+            if settings {
+                SetFocus(self.entry);
+            } else {
+                SetFocus(self.home);
+            }
+        }
+        Ok(())
+    }
+    fn wake(&mut self) -> Result<()> {
+        self.stop_probe();
+        if !self.v.key.ready() {
+            return self.launcher(true);
+        }
+        self.v.running = true;
+        self.v.notice.clear();
+        self.v.settings = false;
+        set_text(self.entry, "");
+        self.paint_pet()?;
+        show(self.home, false);
+        show(self.pet, true);
+        unsafe {
+            SetForegroundWindow(self.pet);
+        }
+        Ok(())
+    }
+    fn pet_scale(&self) -> f32 {
+        self.k * [0.84, 1., 1.20][self.prefs.size]
+    }
+    fn move_pet(&self, p: POINT) {
+        let s = self.pet_scale();
+        let w = px(184, s);
+        let h = px(179, s);
+        pos(self.pet, clamp(p, w, h), w, h, self.prefs.pin);
+        if self.visible {
+            self.position_result()
+        }
+    }
+    fn paint_pet(&self) -> Result<()> {
+        let mut c = Canvas::new(184, 179, self.pet_scale()).ok_or(FAILURE)?;
+        let recording = self.begin.is_some() && !self.processing;
+        c.image(&self.art[recording as usize], [4, 0, 176, 151]);
+        let (status, fill) = if self.processing {
+            ("正在识别…".to_string(), BLUE)
+        } else if let Some(t) = self.begin {
+            let secs = t.elapsed().as_secs();
+            (
+                format!(
+                    "{}  {:02}:{:02}",
+                    if self.demo { "演示中" } else { "录音中" },
+                    secs / 60,
+                    secs % 60
+                ),
+                if t.elapsed().subsec_millis() < 500 {
+                    0xe63f60
+                } else {
+                    0xf1596a
+                },
+            )
+        } else if self.job.is_some() {
+            (
+                if self.demo {
+                    "准备演示…"
+                } else {
+                    "打开麦克风…"
+                }
+                .into(),
+                BLUE,
+            )
+        } else {
+            ("点击说话".into(), 0x304d94)
+        };
+        let w = if self.job.is_some() { 132 } else { 98 };
+        c.rect([(184 - w) / 2 - 2, 137, w + 4, 32], 16, WHITE);
+        c.rect([(184 - w) / 2, 139, w, 28], 14, fill);
+        c.label([0, 139, 184, 28], &status, 13, true, WHITE, true);
+        if !c.finish().ok_or(FAILURE)?.layered(self.pet) {
+            return Err(FAILURE);
+        }
+        Ok(())
+    }
+    fn position_result(&self) {
+        let r = window(self.pet);
+        let w = px(438, self.k);
+        let h = px(205, self.k);
+        let mut p = POINT {
+            x: (r.left + r.right - w) / 2,
+            y: r.top - h - 6,
+        };
+        if p.y
+            < work(POINT {
+                x: r.left,
+                y: r.top,
+            })
+            .top
+        {
+            p.y = r.bottom + 6
+        }
+        let area = work(POINT {
+            x: r.left,
+            y: r.top,
+        });
+        p.x = p.x.clamp(area.left, (area.right - w).max(area.left));
+        p.y = p.y.clamp(area.top, (area.bottom - h).max(area.top));
+        pos(self.bubble, p, w, h, self.prefs.pin);
+    }
+    fn result_view(&self, reset: bool) -> Result<()> {
+        render(
+            self.bubble,
+            Layout::bubble(self.k, self.hover, self.error, &self.info).ok_or(FAILURE)?,
+            self.k,
+            reset,
+        )
+    }
+    fn finish(&mut self, result: std::result::Result<String, String>) -> Result<()> {
+        self.job = None;
+        self.begin = None;
+        self.processing = false;
+        self.timer();
+        self.paint_pet()?;
+        self.error = result.is_err();
+        let msg = result.unwrap_or_else(|e| e);
+        self.info = if self.error && self.v.auth == Auth::Rejected {
+            "右键桌宠打开设置，检查 API Key"
+        } else if self.error {
+            "点击桌宠可重新录音"
+        } else {
+            "可编辑后复制"
+        }
+        .into();
+        if !self.error && self.prefs.auto && !self.demo {
+            if let Some(rec) = CopyRecord::write(self.home, &msg) {
+                self.info = "已自动复制 · 仍可编辑".into();
+                self.clipboard = self.prefs.erase.then_some(rec)
+            } else {
+                self.info = "自动复制失败，请手动复制".into()
+            }
+        }
+        unsafe {
+            SendMessageW(self.editor, EM_SETREADONLY, self.error as _, 0);
+        }
+        set_text(
+            self.editor,
+            &msg.replace("\r\n", "\n").replace('\n', "\r\n"),
+        );
+        unsafe {
+            SendMessageW(self.editor, EM_SETSEL, 0, 0);
+            SendMessageW(self.editor, EM_SCROLLCARET, 0, 0);
+        }
+        self.visible = true;
+        self.position_result();
+        self.result_view(true)?;
+        show(self.editor, true);
+        show(self.bubble, true);
+        Ok(())
+    }
+    fn clicked(&mut self) -> Result<()> {
+        if self.v.auth == Auth::Rejected && self.job.is_none() {
+            return self.launcher(true);
+        }
+        if self.processing {
+            return Ok(());
+        }
+        if let Some(job) = self.job.as_mut() {
+            job.stop();
+            self.processing = true
+        } else {
+            self.dismiss();
+            match Job::start(self.demo) {
+                Ok(job) => self.job = Some(job),
+                Err(_) => return self.finish(Err("录音任务启动失败，请重试。".into())),
+            }
+            self.timer();
+        }
+        self.paint_pet()
+    }
+    fn tick(&mut self) -> Result<()> {
+        if let Some(probe) = &self.probe {
+            let done = match probe.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(voicepet::Error::Network(
+                    "连接测试中断，请重试。".into(),
+                ))),
+            };
+            if let Some(result) = done {
+                self.stop_probe();
+                let status = if self.v.editing {
+                    &mut self.v.draft_auth
+                } else {
+                    &mut self.v.auth
+                };
+                self.v.good = result.is_ok();
+                self.v.notice = match result {
+                    Ok(()) => {
+                        *status = Auth::Verified;
+                        if self.v.editing {
+                            "新 Key 验证通过，请点击「保存设置」。".into()
+                        } else {
+                            "连接成功，当前 Key 已通过认证。".into()
+                        }
+                    }
+                    Err(e) => {
+                        *status = if e == voicepet::Error::Unauthorized {
+                            Auth::Rejected
+                        } else {
+                            Auth::Unknown
+                        };
+                        e.user_message().into()
+                    }
+                };
+                self.refresh(false)?;
+            }
+        }
+        if let Some(keys) = &self.keys {
+            let key = match keys.try_recv() {
+                Ok(k) => Some(k),
+                Err(TryRecvError::Empty) => None,
+                Err(_) => Some(Key::Failed),
+            };
+            if let Some(key) = key {
+                self.v.key = key;
+                self.keys = None;
+                self.timer();
+                self.refresh(false)?
+            }
+        }
+        while let Some(job) = &self.job {
+            match job.events.try_recv() {
+                Ok(Event::Ready) => {
+                    self.begin = Some(Instant::now());
+                    self.paint_pet()?
+                }
+                Ok(Event::Processing) => {
+                    self.processing = true;
+                    self.paint_pet()?
+                }
+                Ok(Event::Authenticated(ok)) => {
+                    self.v.auth = if ok { Auth::Verified } else { Auth::Rejected }
+                }
+                Ok(Event::Done(result)) => return self.finish(result),
+                Err(TryRecvError::Disconnected) => {
+                    return self.finish(Err("任务意外结束，请重试。".into()));
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if self.begin.is_some() && !self.processing {
+            self.paint_pet()?
+        }
+        Ok(())
+    }
+
+    fn stop_probe(&mut self) {
+        if self.v.testing {
+            self.v.notice.clear();
+        }
+        self.probe = None;
+        self.v.testing = false;
+        self.timer();
+    }
+    fn test_key(&mut self) -> Result<()> {
+        if self.probe.is_some() {
+            return Ok(());
+        }
+        self.v.good = false;
+        let raw = text(self.entry);
+        let key = if self.demo {
+            Err("离线演示不会联网或访问凭据。")
+        } else if self.v.clear {
+            Err("已选择清除，请先撤销再测试。")
+        } else {
+            entry_value(&raw).and_then(|s| {
+                if !s.is_empty() {
+                    return Ok(s.to_owned());
+                }
+                match store::resolve() {
+                    Ok((source, key)) => {
+                        self.keys = None;
+                        self.timer();
+                        if source != self.v.key {
+                            self.v.auth = Auth::Unknown;
+                        }
+                        self.v.key = source;
+                        if source == Key::Missing {
+                            Err("请先输入 DeepSeek API Key。")
+                        } else {
+                            Ok(key)
+                        }
+                    }
+                    Err(_) => {
+                        self.keys = None;
+                        self.timer();
+                        self.v.key = Key::Failed;
+                        self.v.auth = Auth::Unknown;
+                        Err("无法读取凭据管理器，请稍后重试。")
+                    }
+                }
+            })
+        };
+        self.v.notice = match key
+            .and_then(|key| Probe::start(key).map_err(|_| "无法启动连接测试，请稍后重试。"))
+        {
+            Ok(probe) => {
+                self.probe = Some(probe);
+                self.v.testing = true;
+                self.timer();
+                "正在验证 API Key，不会上传录音。".into()
+            }
+            Err(msg) => msg.into(),
+        };
+        self.refresh(false)
+    }
+    fn save(&mut self) -> Result<()> {
+        self.v.good = false;
+        if self.demo {
+            self.v.notice = "离线演示未写入设置。".into();
+            return self.refresh(false);
+        }
+        self.stop_probe();
+        self.keys = None;
+        self.timer();
+        let raw = text(self.entry);
+        let clear = self.v.clear;
+        // Persist independently. Neither a registry failure nor a bad key blocks the other.
+        let key_result = if clear { Ok("") } else { entry_value(&raw) }
+            .map_err(|_| "新 Key 未保存，请检查长度或无效字符".to_owned())
+            .and_then(|key| {
+                store::change(key, clear)
+                    .map_err(|e| format!("无法确认密钥更改（{}）", store::short_error(&e)))
+            });
+        let prefs_result = self.v.draft.save();
+        if prefs_result.is_ok() {
+            self.prefs = self.v.draft;
+            let r = window(self.pet);
+            self.move_pet(POINT {
+                x: r.left,
+                y: r.top,
+            });
+        }
+        let key_ok = key_result.is_ok();
+        let msg = match key_result {
+            Err(msg) => {
+                let current = Key::check();
+                if current != self.v.key || clear || entry_value(&raw).is_ok() {
+                    self.v.auth = Auth::Unknown;
+                }
+                self.v.key = current;
+                msg
+            }
+            Ok(source) => {
+                let message = if clear {
+                    self.v.auth = Auth::Unknown;
+                    if source == Key::Env {
+                        "已清除本机 Key，现使用环境变量"
+                    } else {
+                        "已清除本机 Key"
+                    }
+                } else if !raw.is_empty() {
+                    self.v.auth = self.v.draft_auth;
+                    match self.v.auth {
+                        Auth::Verified => "新 Key 已保存并通过认证",
+                        Auth::Rejected => "Key 已保存，但认证失败（401）",
+                        Auth::Unknown => "Key 已保存，尚未验证",
+                    }
+                } else if source == Key::Missing {
+                    self.v.auth = Auth::Unknown;
+                    "尚未配置 API Key"
+                } else {
+                    if source != self.v.key {
+                        self.v.auth = Auth::Unknown;
+                    }
+                    "已沿用当前 Key"
+                };
+                self.v.key = source;
+                self.v.editing = false;
+                self.v.draft_auth = Auth::Unknown;
+                self.v.clear = false;
+                self.v.reveal = false;
+                set_text(self.entry, "");
+                unsafe {
+                    EnableWindow(self.entry, 1);
+                    SendMessageW(self.entry, EM_SETPASSWORDCHAR, 0x25cf, 0);
+                }
+                message.to_owned()
+            }
+        };
+        if !self.v.key.ready() || self.v.auth == Auth::Rejected {
+            self.v.running = false;
+        }
+        self.v.good = key_ok
+            && prefs_result.is_ok()
+            && self.v.auth != Auth::Rejected
+            && (clear || self.v.key.ready());
+        self.v.notice = match prefs_result {
+            Ok(()) => format!("{msg}。偏好已保存。"),
+            Err(e) => format!("{msg}。\n偏好未保存（{}）。", store::short_error(&e)),
+        };
+        self.refresh(true)
+    }
+    fn do_action(&mut self, id: Action) -> Result<()> {
+        match id {
+            Start => {
+                if self.v.auth == Auth::Rejected {
+                    return self.launcher(true);
+                }
+                return match self.v.key {
+                    Key::Pending => Ok(()),
+                    Key::Failed => {
+                        self.check();
+                        self.refresh(false)
+                    }
+                    Key::Missing => self.launcher(true),
+                    _ => self.wake(),
+                };
+            }
+            Settings | Options | Back => {
+                self.v.notice.clear();
+                return self.launcher(!self.v.settings);
+            }
+            Hide => {
+                self.v.running = false;
+                return self.launcher(false);
+            }
+            Minimize => unsafe {
+                self.cancel();
+                ShowWindow(self.home, SW_MINIMIZE);
+                return Ok(());
+            },
+            Close => {
+                if self.v.running && self.v.key.ready() {
+                    return self.wake();
+                }
+                unsafe { PostQuitMessage(0) }
+                return Ok(());
+            }
+            Reveal => {
+                self.v.reveal = !self.v.reveal;
+                unsafe {
+                    SendMessageW(
+                        self.entry,
+                        EM_SETPASSWORDCHAR,
+                        if self.v.reveal { 0 } else { 0x25cf },
+                        0,
+                    );
+                }
+                invalidate(self.entry)
+            }
+            Clear => {
+                self.stop_probe();
+                self.v.clear = !self.v.clear;
+                unsafe {
+                    EnableWindow(self.entry, (!self.v.clear) as _);
+                }
+            }
+            Small | Medium | Large => self.v.draft.size = id as usize - Small as usize,
+            Pin => self.v.draft.pin ^= true,
+            Auto => self.v.draft.auto ^= true,
+            Erase => self.v.draft.erase ^= true,
+            Save => return self.save(),
+            Test => return self.test_key(),
+            Dismiss => {
+                self.dismiss();
+                return Ok(());
+            }
+            Copy => {
+                self.info = if self.demo {
+                    "离线演示不会改写剪贴板"
+                } else if CopyRecord::write(self.home, &text(self.editor)).is_some() {
+                    self.clipboard = None;
+                    "已复制到剪贴板"
+                } else {
+                    "复制失败，请重试"
+                }
+                .into();
+                return self.result_view(false);
+            }
+        }
+        self.v.notice.clear();
+        self.refresh(true)
+    }
+    fn menu(&mut self) -> Result<()> {
+        unsafe {
+            let p = cursor();
+            let m = CreatePopupMenu();
+            if m.is_null() {
+                return Ok(());
+            }
+            for (id, s) in [
+                (1, "打开启动台"),
+                (
+                    2,
+                    if self.job.is_some() {
+                        "设置（任务中不可用）"
+                    } else {
+                        "设置…"
+                    },
+                ),
+                (3, "收起桌宠"),
+                (4, "退出 VoicePet"),
+            ] {
+                if id == 4 {
+                    AppendMenuW(m, MF_SEPARATOR, 0, null());
+                }
+                AppendMenuW(
+                    m,
+                    if id == 2 && self.job.is_some() {
+                        MF_GRAYED
+                    } else {
+                        MF_STRING
+                    },
+                    id,
+                    wide(s).as_ptr(),
+                );
+            }
+            SetForegroundWindow(self.pet);
+            let id = TrackPopupMenu(
+                m,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                p.x,
+                p.y,
+                0,
+                self.pet,
+                null(),
+            );
+            DestroyMenu(m);
+            match id {
+                1 => self.launcher(false),
+                2 => self.launcher(true),
+                3 => self.do_action(Hide),
+                4 => {
+                    PostQuitMessage(0);
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+    fn pet_event(&mut self, m: &MSG) -> Result<bool> {
+        unsafe {
+            match m.message {
+                WM_LBUTTONDOWN => {
+                    let r = window(self.pet);
+                    self.drag = Some(PetDrag {
+                        start: cursor(),
+                        origin: POINT {
+                            x: r.left,
+                            y: r.top,
+                        },
+                        moved: false,
+                    });
+                    SetCapture(self.pet);
+                }
+                WM_MOUSEMOVE => {
+                    if let Some(d) = &mut self.drag {
+                        let p = cursor();
+                        let dx = p.x - d.start.x;
+                        let dy = p.y - d.start.y;
+                        d.moved |= dx.abs() + dy.abs() > 5;
+                        if d.moved {
+                            let p = POINT {
+                                x: d.origin.x + dx,
+                                y: d.origin.y + dy,
+                            };
+                            self.move_pet(p)
+                        }
+                    }
+                }
+                WM_LBUTTONUP => {
+                    if let Some(d) = self.drag.take() {
+                        ReleaseCapture();
+                        if !d.moved {
+                            self.clicked()?
+                        } else if !self.demo {
+                            let r = window(self.pet);
+                            store::save_position(r.left, r.top)
+                        }
+                    }
+                }
+                WM_RBUTTONUP => self.menu()?,
+                WM_KEYDOWN if m.lParam & (1 << 30) == 0 => match m.wParam as u16 {
+                    VK_RETURN | VK_SPACE => self.clicked()?,
+                    VK_APPS => self.menu()?,
+                    VK_ESCAPE => self.launcher(false)?,
+                    _ => return Ok(false),
+                },
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+    }
+    fn handle(&mut self, m: &MSG) -> Result<bool> {
+        unsafe {
+            let h = m.hwnd;
+            if h == self.pet && self.pet_event(m)? {
+                return Ok(true);
+            }
+            match m.message {
+                ENTRY_CHANGED if h == self.home && self.v.settings => {
+                    // Ignore the reset sent by SetWindowText after a successful save.
+                    let editing = GetWindowTextLengthW(self.entry) > 0;
+                    if editing || self.v.editing {
+                        self.stop_probe();
+                        self.v.editing = editing;
+                        self.v.draft_auth = Auth::Unknown;
+                        self.v.notice.clear();
+                        self.refresh(false)?;
+                    }
+                }
+                COMMAND => {
+                    if let Some(id) = action(h, m.wParam) {
+                        self.do_action(id)?
+                    }
+                }
+                QUIT => {
+                    if h == self.bubble {
+                        self.dismiss()
+                    } else if h == self.home {
+                        self.do_action(Close)?
+                    } else {
+                        PostQuitMessage(0)
+                    }
+                }
+                WAKE => {
+                    if self.job.is_some() {
+                        SetForegroundWindow(self.pet);
+                    } else if IsWindowVisible(self.home) != 0 {
+                        ShowWindow(self.home, SW_RESTORE);
+                        SetForegroundWindow(self.home);
+                    } else {
+                        self.launcher(false)?
+                    }
+                }
+                CANCEL => {
+                    if h == self.home {
+                        self.cancel();
+                        self.refresh(false)?
+                    }
+                }
+                SCREEN => {
+                    let r = window(self.pet);
+                    self.move_pet(POINT {
+                        x: r.left,
+                        y: r.top,
+                    });
+                    let r = window(self.home);
+                    if IsIconic(self.home) == 0 {
+                        let w = r.right - r.left;
+                        let height = r.bottom - r.top;
+                        pos(
+                            self.home,
+                            clamp(
+                                POINT {
+                                    x: r.left,
+                                    y: r.top,
+                                },
+                                w,
+                                height,
+                            ),
+                            w,
+                            height,
+                            false,
+                        )
+                    }
+                }
+                WM_TIMER if h == self.home => self.tick()?,
+                WM_MOUSEMOVE => {
+                    let next = action(GetParent(h), GetDlgCtrlID(h) as usize);
+                    if next != self.hover {
+                        self.hover = next;
+                        if IsWindowVisible(self.home) != 0 {
+                            self.refresh(false)?
+                        }
+                        if self.visible {
+                            self.result_view(false)?
+                        }
+                    }
+                    if next.is_some() {
+                        SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    }
+                    return Ok(false);
+                }
+                WM_KEYDOWN => {
+                    let root = GetAncestor(h, GA_ROOT);
+                    let key = m.wParam as u16;
+                    if key == VK_ESCAPE {
+                        if root == self.bubble {
+                            self.dismiss()
+                        } else if root == self.home && self.v.settings {
+                            self.do_action(Back)?
+                        }
+                    } else if key == VK_RETURN && h != self.editor {
+                        if m.lParam & (1 << 30) == 0 {
+                            if h == self.entry {
+                                self.save()?
+                            } else if let Some(id) = action(root, GetDlgCtrlID(h) as _) {
+                                self.do_action(id)?
+                            } else if h == self.home {
+                                self.do_action(if self.v.settings { Save } else { Start })?
+                            }
+                        }
+                    } else if key == VK_TAB {
+                        let next = GetNextDlgTabItem(
+                            root,
+                            if root == h { null_mut() } else { h },
+                            (GetKeyState(VK_SHIFT as i32) < 0) as _,
+                        );
+                        if !next.is_null() {
+                            SetFocus(next);
+                        }
+                    } else if key == 65
+                        && GetKeyState(VK_CONTROL as i32) < 0
+                        && (h == self.entry || h == self.editor)
+                    {
+                        SendMessageW(h, EM_SETSEL, 0, -1);
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cancel();
+        unsafe {
+            for h in [self.bubble, self.pet, self.home] {
+                DestroyWindow(h);
+            }
+            DeleteObject(self.font);
+        }
+        FRAMES.with_borrow_mut(Vec::clear);
+    }
+}
+struct Guard(HANDLE);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+pub fn run(demo: bool) -> Result<()> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let class = wide(if demo {
+            "VoicePet.Rust.Demo"
+        } else {
+            "VoicePet.Rust.Main"
+        });
+        let name = wide(if demo {
+            r"Local\VoicePet.Rust.Demo"
+        } else {
+            r"Local\VoicePet.Rust.Main"
+        });
+        let instance = Guard(CreateMutexW(null(), 0, name.as_ptr()));
+        if instance.0.is_null() {
+            return Err("无法初始化单实例保护。");
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            for _ in 0..20 {
+                let h = FindWindowW(class.as_ptr(), wide("VoicePet").as_ptr());
+                if !h.is_null() {
+                    PostMessageW(h, WAKE, 0, 0);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40))
+            }
+            return Ok(());
+        }
+        let module = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(proc),
+            hInstance: module,
+            hIcon: LoadIconW(module, 1 as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(FAILURE);
+        }
+        // CS_DROPSHADOW would outline the transparent part of the sprite.
+        let pet_class = wide("VoicePet.TransparentSprite");
+        if RegisterClassW(&WNDCLASSW {
+            style: 0,
+            lpszClassName: pet_class.as_ptr(),
+            hCursor: LoadCursorW(null_mut(), IDC_HAND),
+            ..wc
+        }) == 0
+        {
+            return Err(FAILURE);
+        }
+        let mut app = App::create(&class, demo)?;
+        let mut m = MSG::default();
+        loop {
+            match GetMessageW(&mut m, null_mut(), 0, 0) {
+                -1 => return Err("无法读取窗口消息。"),
+                0 => break,
+                _ => {}
+            }
+            if !app.handle(&m)? {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn key_entry_distinguishes_blank_from_invalid() {
+        assert_eq!(entry_value(""), Ok(""));
+        assert_eq!(entry_value("  dummy-token\r\n"), Ok("dummy-token"));
+        for bad in [" ", "a b", "中", "x\ny", &"a".repeat(1281)] {
+            assert!(entry_value(bad).is_err());
+        }
+    }
+    #[test]
+    fn preview() {
+        std::fs::create_dir_all("target").unwrap();
+        for (settings, bytes, file) in [
+            (
+                false,
+                include_bytes!("../assets/home.png").as_slice(),
+                "target/launcher.png",
+            ),
+            (
+                true,
+                include_bytes!("../assets/settings.png").as_slice(),
+                "target/settings.png",
+            ),
+        ] {
+            let v = View {
+                settings,
+                key: Key::Missing,
+                ..Default::default()
+            };
+            let layout = Layout::launcher(&bg(bytes, 1.).unwrap(), 1., &v, None);
+            for (i, b) in layout.buttons.iter().enumerate() {
+                assert!(!layout.buttons[..i].iter().any(|x| x.0 == b.0));
+            }
+            layout.paint.finish().unwrap().export(file);
+        }
+    }
+}

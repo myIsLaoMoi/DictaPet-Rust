@@ -1,0 +1,400 @@
+use crate::draw::wide;
+use std::{fs, io, path::PathBuf, ptr::null_mut};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::Credentials::*,
+    System::{DataExchange::*, Memory::*},
+};
+use winreg::{
+    RegKey,
+    enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
+    types::{FromRegValue, ToRegValue},
+};
+
+const PATH: &str = r"Software\VoicePet\Rust";
+// Only numeric preferences and window coordinates can use this fallback.
+fn local_file(name: &str) -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    dir.is_absolute()
+        .then(|| dir.join(r"VoicePet\Rust").join(format!("{name}.json")))
+}
+fn portable_file(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    Some(
+        exe.parent()?
+            .join("VoicePet.data")
+            .join(profile.file_name()?)
+            .join(format!("{name}.json")),
+    )
+}
+fn settings_files(name: &str) -> impl Iterator<Item = PathBuf> {
+    [local_file(name), portable_file(name)]
+        .into_iter()
+        .flatten()
+}
+fn read_number<T: FromRegValue + std::str::FromStr>(name: &str) -> io::Result<T> {
+    if let Some(file) = settings_files(name).find(|p| p.exists()) {
+        return fs::read_to_string(file)?
+            .trim()
+            .parse()
+            .map_err(|_| io::ErrorKind::InvalidData.into());
+    }
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(PATH, KEY_QUERY_VALUE)?
+        .get_value(name)
+}
+fn write_registry<T: FromRegValue + ToRegValue + PartialEq>(
+    name: &str,
+    value: &T,
+) -> io::Result<()> {
+    let (k, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(PATH, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+    k.set_value(name, value)?;
+    if k.get_value::<T, _>(name)? != *value {
+        return Err(io::Error::other("注册表回读不一致"));
+    }
+    Ok(())
+}
+fn write_number<T: FromRegValue + ToRegValue + PartialEq + std::fmt::Display>(
+    name: &str,
+    value: T,
+) -> io::Result<()> {
+    // Use the same priority as read_number once a fallback has been created.
+    if let Some(file) = settings_files(name).find(|p| p.exists()) {
+        return write_local_number(&file, &value);
+    }
+    let Err(reg) = write_registry(name, &value) else {
+        return Ok(());
+    };
+    let mut errors = format!("注册表{}", short_error(&reg));
+    for file in settings_files(name) {
+        match write_local_number(&file, &value) {
+            Ok(()) => return Ok(()),
+            Err(e) => errors.push_str(&format!("，文件{}", short_error(&e))),
+        }
+    }
+    Err(io::Error::other(errors))
+}
+fn write_local_number(file: &std::path::Path, value: impl std::fmt::Display) -> io::Result<()> {
+    let temp = file.with_extension(format!("{}.tmp", std::process::id()));
+    let result = (|| {
+        fs::create_dir_all(file.parent().unwrap())?;
+        let data = value.to_string();
+        fs::write(&temp, &data)?;
+        fs::rename(&temp, file)?;
+        if fs::read_to_string(file)? != data {
+            return Err(io::Error::other("文件回读不一致"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+pub fn short_error(e: &io::Error) -> String {
+    if let Some(code) = e.raw_os_error() {
+        format!("错误 {code}")
+    } else {
+        e.to_string()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Prefs {
+    pub size: usize,
+    pub pin: bool,
+    pub auto: bool,
+    pub erase: bool,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            size: 1,
+            pin: true,
+            auto: false,
+            erase: true,
+        }
+    }
+}
+impl Prefs {
+    fn bits(self) -> u32 {
+        self.size as u32
+            | (self.pin as u32) << 2
+            | (self.auto as u32) << 3
+            | (self.erase as u32) << 4
+    }
+    fn decode(bits: u32) -> Self {
+        if bits > 31 || bits & 3 == 3 {
+            return Self::default();
+        }
+        Self {
+            size: (bits & 3) as usize,
+            pin: bits & 4 != 0,
+            auto: bits & 8 != 0,
+            erase: bits & 16 != 0,
+        }
+    }
+    pub fn load() -> Self {
+        read_number("Settings")
+            .map(Self::decode)
+            .unwrap_or_default()
+    }
+    pub fn save(self) -> io::Result<()> {
+        write_number("Settings", self.bits())
+    }
+}
+pub fn position() -> Option<(i32, i32)> {
+    let p: u64 = read_number("Position").ok()?;
+    Some(((p >> 32) as i32, p as i32))
+}
+pub fn save_position(x: i32, y: i32) {
+    let _ = write_number("Position", ((x as u64) << 32) | (y as u32 as u64));
+}
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Key {
+    #[default]
+    Pending,
+    Demo,
+    Missing,
+    Stored,
+    Env,
+    Failed,
+}
+impl Key {
+    pub fn ready(self) -> bool {
+        matches!(self, Self::Demo | Self::Stored | Self::Env)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Demo => "离线演示不会读取或更改密钥",
+            Self::Stored => "已保存到 Windows 凭据管理器",
+            Self::Env => "来自环境变量 DEEPSEEK_API_KEY",
+            Self::Failed => "凭据管理器不可用，请稍后重试",
+            Self::Missing => "尚未配置，请粘贴你的 API Key",
+            Self::Pending => "正在检查本机凭据…",
+        }
+    }
+    pub fn check() -> Self {
+        resolve().map(|p| p.0).unwrap_or(Self::Failed)
+    }
+}
+const TARGETS: [&str; 2] = ["VoicePet.DeepSeek", "DeepSeek API Key@VoicePet.DeepSeek"];
+const ACCOUNT: &str = "DeepSeek API Key";
+struct Entry(*mut CREDENTIALW);
+impl Drop for Entry {
+    fn drop(&mut self) {
+        unsafe { CredFree(self.0.cast()) }
+    }
+}
+fn read(target: &str) -> io::Result<Option<String>> {
+    let mut ptr = null_mut();
+    // CredRead owns the returned allocation until CredFree. Check account and length before decoding bytes.
+    unsafe {
+        if CredReadW(wide(target).as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        let entry = Entry(ptr);
+        let c = entry.0.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        if c.UserName.is_null()
+            || !wide(ACCOUNT)
+                .into_iter()
+                .enumerate()
+                .all(|(i, ch)| *c.UserName.add(i) == ch)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let n = c.CredentialBlobSize as usize;
+        if n == 0 {
+            return Ok(Some(String::new()));
+        }
+        if n > 2560 || !n.is_multiple_of(2) || c.CredentialBlob.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let bytes = std::slice::from_raw_parts(c.CredentialBlob, n);
+        let utf: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        Ok(Some(
+            String::from_utf16(&utf).map_err(|_| io::ErrorKind::InvalidData)?,
+        ))
+    }
+}
+pub fn resolve() -> io::Result<(Key, String)> {
+    for t in TARGETS {
+        if let Some(key) = read(t)?
+            && !key.trim().is_empty()
+        {
+            return Ok((Key::Stored, key.trim().into()));
+        }
+    }
+    let env = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+    Ok((
+        if env.trim().is_empty() {
+            Key::Missing
+        } else {
+            Key::Env
+        },
+        env.trim().into(),
+    ))
+}
+pub fn change(key: &str, clear: bool) -> io::Result<Key> {
+    if clear {
+        for t in TARGETS.into_iter().rev() {
+            if read(t)?.is_some()
+                && unsafe { CredDeleteW(wide(t).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    } else if !key.is_empty() {
+        read(TARGETS[0])?;
+        let mut user = wide(ACCOUNT);
+        let mut target = wide(TARGETS[0]);
+        let mut blob: Vec<u16> = key.encode_utf16().collect();
+        let c = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            UserName: user.as_mut_ptr(),
+            TargetName: target.as_mut_ptr(),
+            CredentialBlob: blob.as_mut_ptr().cast(),
+            CredentialBlobSize: (blob.len() * 2) as _,
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        if unsafe { CredWriteW(&c, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // Verify using the exact priority and decoding used for the next recording.
+    let (source, effective) = resolve()?;
+    if (clear && source == Key::Stored)
+        || (!clear && !key.is_empty() && (source != Key::Stored || effective != key))
+    {
+        return Err(io::Error::other("密钥回读不一致"));
+    }
+    Ok(source)
+}
+
+struct Clipboard;
+impl Clipboard {
+    fn open(h: HWND) -> Option<Self> {
+        (unsafe { OpenClipboard(h) } != 0)
+            .then_some(())
+            .map(|_| Self)
+    }
+    fn put(&self, fmt: u32, bytes: &[u8]) -> bool {
+        unsafe {
+            if fmt == 0 {
+                return false;
+            }
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if mem.is_null() {
+                return false;
+            }
+            let dst = GlobalLock(mem);
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
+                GlobalUnlock(mem);
+                // Ownership transfers to the system only on success.
+                if !SetClipboardData(fmt, mem).is_null() {
+                    return true;
+                }
+            }
+            GlobalFree(mem);
+            false
+        }
+    }
+}
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+pub struct CopyRecord(u32, Vec<u8>);
+impl CopyRecord {
+    pub fn write(hwnd: HWND, text: &str) -> Option<Self> {
+        if text.is_empty() || text.contains('\0') {
+            return None;
+        }
+        let bytes: Vec<_> = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
+        let clip = Clipboard::open(hwnd)?;
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return None;
+            }
+            for f in [
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard",
+                "ExcludeClipboardContentFromMonitorProcessing",
+            ] {
+                if !clip.put(RegisterClipboardFormatW(wide(f).as_ptr()), &[0; 4]) {
+                    return None;
+                }
+            }
+            if !clip.put(13, &bytes) {
+                return None;
+            }
+            Some(Self(GetClipboardSequenceNumber(), bytes))
+        }
+    }
+    pub fn clear(&self, hwnd: HWND) -> bool {
+        let Some(_clip) = Clipboard::open(hwnd) else {
+            return false;
+        };
+        unsafe {
+            if self.0 == 0 || GetClipboardSequenceNumber() != self.0 || GetClipboardOwner() != hwnd
+            {
+                return true;
+            }
+            let m = GetClipboardData(13);
+            if m.is_null() || GlobalSize(m) < self.1.len() {
+                return false;
+            }
+            let data = GlobalLock(m);
+            if data.is_null() {
+                return false;
+            }
+            let equal = std::slice::from_raw_parts(data.cast::<u8>(), self.1.len()) == self.1;
+            GlobalUnlock(m);
+            !equal || EmptyClipboard() != 0
+        }
+    }
+}
+#[test]
+fn local_settings_can_be_replaced() {
+    let dir = PathBuf::from("target").join(format!(
+        "voicepet-prefs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let file = dir.join("Settings.json");
+    for value in [21u32, 22, 29] {
+        write_local_number(&file, value).unwrap();
+        let bits = fs::read_to_string(&file).unwrap().parse::<u32>().unwrap();
+        assert_eq!(Prefs::decode(bits).bits(), value);
+    }
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+#[test]
+fn preferences_round_trip() {
+    for b in 0..32 {
+        if b & 3 != 3 {
+            assert_eq!(Prefs::decode(b).bits(), b)
+        }
+    }
+    assert!(!Prefs::decode(0xffff).auto);
+    assert!(!Prefs::default().auto)
+}
