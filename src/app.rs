@@ -2,7 +2,7 @@
 //! enqueue commands; window state changes happen back in the message loop.
 use crate::{
     draw::*,
-    motion::{Motion, TRANSITION_MS},
+    motion::{Motion, POPUP_MS, TRANSITION_MS, popup_frame},
     session::{Event, Job},
     store::{self, CopyRecord, Key, Prefs},
     view::{
@@ -34,6 +34,7 @@ const ENTRY_FOCUS: u32 = WM_APP + 7;
 const EDITOR_CHANGED: u32 = WM_APP + 8;
 const CAPTURE_LOST: u32 = WM_APP + 9;
 const MOTION_TIMER: usize = 3;
+const POPUP_TIMER: usize = 4;
 const SWITCH_TIMER: usize = 2;
 const KEY_INPUT: i32 = 2;
 const FAILURE: &str = "无法创建窗口或加载界面资源，请关闭其他程序后重试。";
@@ -483,8 +484,8 @@ fn pet_scale(k: f32, size: usize) -> f32 {
 }
 fn pet_art(k: f32) -> Result<Artwork> {
     let idle = image(include_bytes!("../assets/idle.png"))?;
-    let sprite = |source: &Pixmap| Pet::sprite(source, k).ok_or(FAILURE);
-    let blink = |patch: &[u8]| {
+    let sprite = |source: &Pixmap| Pet::sprite(source, k, 0).ok_or(FAILURE);
+    let expression = |patch: &[u8]| {
         let mut layer = idle.clone();
         layer.draw_pixmap(
             132,
@@ -498,9 +499,13 @@ fn pet_art(k: f32) -> Result<Artwork> {
     };
     Ok(Artwork {
         open: sprite(&idle)?,
-        half: blink(include_bytes!("../assets/blink-half.png"))?,
-        closed: blink(include_bytes!("../assets/blink-closed.png"))?,
-        speaking: sprite(&image(include_bytes!("../assets/speaking.png"))?)?,
+        half: expression(include_bytes!("../assets/blink-half.png"))?,
+        closed: expression(include_bytes!("../assets/blink-closed.png"))?,
+        smile: expression(include_bytes!("../assets/smile.png"))?,
+        // The recording artwork has less space above its headdress. Match
+        // the idle frame's top margin so the upward rebound stays in bounds.
+        speaking: Pet::sprite(&image(include_bytes!("../assets/speaking.png"))?, k, 4)
+            .ok_or(FAILURE)?,
     })
 }
 fn animations_enabled() -> bool {
@@ -586,6 +591,7 @@ struct App {
     clipboard: Option<CopyRecord>,
     feedback: Feedback,
     placement: Option<Placement>,
+    popup: Option<Instant>,
     line_height: i32,
     started: Instant,
 }
@@ -668,6 +674,7 @@ impl App {
                 clipboard: None,
                 feedback: Feedback::Ready,
                 placement: None,
+                popup: None,
                 line_height: text_height(font, k),
                 started: Instant::now(),
             };
@@ -720,6 +727,7 @@ impl App {
     }
     fn dismiss(&mut self) {
         show(self.bubble, false);
+        self.end_popup();
         self.placement = None;
         set_text(self.editor, "");
         if let Some(record) = self.clipboard.take()
@@ -873,7 +881,76 @@ impl App {
         }
         Ok(())
     }
+    fn begin_popup(&mut self) {
+        if !self.motion.as_ref().is_some_and(Motion::enabled) {
+            return;
+        }
+        unsafe {
+            if SetTimer(self.bubble, POPUP_TIMER, 16, None) == 0 {
+                return;
+            }
+            let style = GetWindowLongW(self.bubble, GWL_EXSTYLE);
+            SetWindowLongW(self.bubble, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+        }
+        self.popup = Some(Instant::now());
+        self.advance_popup();
+    }
+    fn advance_popup(&mut self) {
+        let (Some(start), Some(p)) = (self.popup, self.placement) else {
+            return;
+        };
+        let ms = start.elapsed().as_millis() as u64;
+        if ms >= POPUP_MS {
+            self.end_popup();
+            return;
+        }
+        let (offset, alpha) = popup_frame(ms);
+        let dy = (offset * self.k).round() as i32;
+        unsafe {
+            if SetLayeredWindowAttributes(self.bubble, 0, alpha, LWA_ALPHA) == 0 {
+                self.end_popup();
+                return;
+            }
+            SetWindowPos(
+                self.bubble,
+                null_mut(),
+                p.x,
+                p.y + if p.layout.below { -dy } else { dy },
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    fn end_popup(&mut self) {
+        if self.popup.take().is_none() {
+            return;
+        }
+        unsafe {
+            KillTimer(self.bubble, POPUP_TIMER);
+            let style = GetWindowLongW(self.bubble, GWL_EXSTYLE);
+            SetWindowLongW(self.bubble, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
+            if let Some(p) = self.placement {
+                SetWindowPos(
+                    self.bubble,
+                    null_mut(),
+                    p.x,
+                    p.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            RedrawWindow(
+                self.bubble,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
+            );
+        }
+    }
     fn position_result(&mut self, refresh: bool) -> Result<()> {
+        self.end_popup();
         let pet = window(self.pet);
         let area = work(POINT {
             x: (pet.left + pet.right) / 2,
@@ -979,8 +1056,12 @@ impl App {
         }
         self.hover = None;
         self.position_result(true)?;
+        if let Some(motion) = &mut self.motion {
+            motion.result(Instant::now(), !self.feedback.error());
+        }
         self.paint_pet()?;
         show(self.editor, true);
+        self.begin_popup();
         show(self.bubble, true);
         Ok(())
     }
@@ -990,6 +1071,9 @@ impl App {
         }
         if self.processing {
             return Ok(());
+        }
+        if let Some(motion) = &mut self.motion {
+            motion.tap(Instant::now());
         }
         if let Some(job) = self.job.as_mut() {
             job.stop();
@@ -1477,6 +1561,15 @@ impl App {
     fn handle(&mut self, m: &MSG) -> Result<bool> {
         unsafe {
             let h = m.hwnd;
+            if self.popup.is_some()
+                && matches!(
+                    m.message,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_KEYDOWN | WM_MOUSEWHEEL | COMMAND
+                )
+                && (h == self.pet || GetAncestor(h, GA_ROOT) == self.bubble)
+            {
+                self.end_popup();
+            }
             if h == self.pet && self.pet_event(m)? {
                 return Ok(true);
             }
@@ -1563,6 +1656,7 @@ impl App {
                         )
                     }
                 }
+                WM_TIMER if h == self.bubble && m.wParam == POPUP_TIMER => self.advance_popup(),
                 WM_TIMER if h == self.home && m.wParam == SWITCH_TIMER => {
                     if self.v.slide.is_some() {
                         if !self.v.sliding() {
@@ -1892,6 +1986,68 @@ mod tests {
                         .finish()
                         .unwrap()
                         .export(&format!("target/motion-{name}.png"));
+                }
+            }
+        }
+    }
+    #[test]
+    fn feedback_keeps_status_visible_and_smiles_only_on_success() {
+        use crate::motion::{Eyes, Pose};
+        for k in [0.42, 0.84, 1., 1.2, 1.5, 2., 3.6] {
+            let art = pet_art(k).unwrap();
+            for state in [
+                Pet::Opening,
+                Pet::Recording,
+                Pet::Processing,
+                Pet::Complete,
+                Pet::Retry,
+                Pet::CheckKey,
+            ] {
+                let render = |eyes, lift| {
+                    state
+                        .paint(
+                            &art,
+                            k,
+                            Default::default(),
+                            false,
+                            Pose {
+                                eyes,
+                                lift,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .img
+                };
+                let normal = render(Eyes::Open, 0.);
+                let smile = render(Eyes::Happy, 0.);
+                assert_eq!(normal.data() != smile.data(), state == Pet::Complete);
+                let w = normal.width() as usize;
+                let badge = |img: &Pixmap| {
+                    img.data()
+                        .chunks_exact(w * 4)
+                        .skip(px(146, k) as usize)
+                        .take(px(16, k) as usize)
+                        .flat_map(|row| {
+                            row[px(45, k) as usize * 4..px(139, k) as usize * 4]
+                                .iter()
+                                .copied()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if matches!(state, Pet::Opening | Pet::Recording | Pet::Processing) {
+                    for lift in [-6., 2.] {
+                        let frame = render(Eyes::Open, lift);
+                        assert!(badge(&normal) == badge(&frame));
+                        assert!(
+                            frame.data()[..w * 4]
+                                .iter()
+                                .skip(3)
+                                .step_by(4)
+                                .all(|a| *a < 32),
+                            "top clipped {k} {state:?} {lift}"
+                        );
+                    }
                 }
             }
         }

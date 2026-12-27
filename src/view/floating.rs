@@ -24,6 +24,7 @@ pub struct Artwork {
     pub open: Pixmap,
     pub half: Pixmap,
     pub closed: Pixmap,
+    pub smile: Pixmap,
     pub speaking: Pixmap,
 }
 
@@ -52,9 +53,9 @@ fn sparkle(c: &mut Canvas, x: i32, y: i32, r: i32, ink: u32) {
 impl Pet {
     // Cache the scaled artwork once per size. Halving in steps averages adjacent
     // pixels instead of skipping over fine outlines on small sprites.
-    pub fn sprite(source: &Pixmap, k: f32) -> Option<Pixmap> {
+    pub fn sprite(source: &Pixmap, k: f32, top: i32) -> Option<Pixmap> {
         let w = px(184, k);
-        let h = px(159, k);
+        let h = px(159 - top, k);
         let mut factor = 1;
         while w * factor * 2 <= source.width() as i32 {
             factor *= 2;
@@ -78,7 +79,9 @@ impl Pet {
             layer = half;
         }
         let mut base = Canvas::new(184, 179, k)?;
-        base.img.data_mut()[..layer.img.data().len()].copy_from_slice(layer.img.data());
+        let start = (px(top, k) * w * 4) as usize;
+        base.img.data_mut()[start..start + layer.img.data().len()]
+            .copy_from_slice(layer.img.data());
         Some(base.img)
     }
     pub fn paint(
@@ -93,6 +96,7 @@ impl Pet {
             (Self::Recording, _) => &art.speaking,
             (Self::Idle, Eyes::Half) => &art.half,
             (Self::Idle, Eyes::Closed) => &art.closed,
+            (Self::Complete, Eyes::Happy) => &art.smile,
             _ => &art.open,
         };
         let mut c = if pose.lift == 0. && pose.tilt == 0. {
