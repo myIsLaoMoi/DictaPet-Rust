@@ -1,5 +1,6 @@
 //! The pet is a layered bitmap. The speech bubble hosts a native text editor.
 use super::*;
+use crate::dock::Edge;
 use crate::motion::{Eyes, Pose};
 use std::time::Duration;
 use tiny_skia::{FilterQuality, PixmapPaint, Transform};
@@ -51,6 +52,35 @@ fn sparkle(c: &mut Canvas, x: i32, y: i32, r: i32, ink: u32) {
 }
 
 impl Pet {
+    pub fn peek(art: &Artwork, k: f32, edge: Edge, amount: f32) -> Option<Canvas> {
+        // Pivot in the head. Bring the eyes just inside the edge, leaving
+        // the microphone, body and status badge out of the way.
+        let (x, y, angle) = match edge {
+            Edge::Left => (17., 89., 76.),
+            Edge::Right => (167., 89., -76.),
+            Edge::Top => (92., 17., 180.),
+            Edge::Bottom => (92., 162., 0.),
+        };
+        let t = amount * amount * (3. - 2. * amount);
+        let scale = 1. - 0.47 * t;
+        let matrix = Transform::from_translate(-92. * k, -79. * k)
+            .post_scale(scale, scale)
+            .post_rotate(angle * t)
+            .post_translate((92. + (x - 92.) * t) * k, (79. + (y - 79.) * t) * k);
+        let mut c = Canvas::new(184, 179, k)?;
+        c.img.draw_pixmap(
+            0,
+            0,
+            art.open.as_ref(),
+            &PixmapPaint {
+                quality: FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            matrix,
+            None,
+        );
+        Some(c)
+    }
     // Cache the scaled artwork once per size. Halving in steps averages adjacent
     // pixels instead of skipping over fine outlines on small sprites.
     pub fn sprite(source: &Pixmap, k: f32, top: i32) -> Option<Pixmap> {

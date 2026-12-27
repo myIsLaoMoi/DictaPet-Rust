@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod dock;
 mod draw;
 mod motion;
 mod session;

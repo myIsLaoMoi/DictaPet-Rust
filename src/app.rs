@@ -1,6 +1,7 @@
 //! The UI thread owns every HWND and bitmap. Native callbacks only paint or
 //! enqueue commands; window state changes happen back in the message loop.
 use crate::{
+    dock::{Dock, Edge},
     draw::*,
     motion::{Motion, POPUP_MS, TRANSITION_MS, popup_frame},
     session::{Event, Job},
@@ -400,6 +401,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PostMessageW(h, SCREEN, 0, 0);
                 0
             }
+            WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => {
+                PostMessageW(h, SCREEN, 0, 0);
+                0
+            }
             WM_ENDSESSION if w != 0 => {
                 PostQuitMessage(0);
                 0
@@ -577,6 +582,7 @@ struct App {
     portrait: Pixmap,
     art: Artwork,
     motion: Option<Motion>,
+    dock: Dock,
     motion_interval: u32,
     v: View,
     prefs: Prefs,
@@ -658,6 +664,7 @@ impl App {
                     bg(include_bytes!("../assets/settings.png"), k)?,
                 ],
                 motion: None,
+                dock: Dock::default(),
                 motion_interval: 0,
                 art: pet_art(pet_scale(k, prefs.size))?,
                 portrait: image(include_bytes!("../assets/portrait.png"))?,
@@ -678,9 +685,16 @@ impl App {
                 line_height: text_height(font, k),
                 started: Instant::now(),
             };
-            let (x, y) = if demo { None } else { store::position() }
-                .unwrap_or((area.right - px(240, k), area.bottom - px(222, k)));
-            app.move_pet(POINT { x, y })?;
+            let saved = if demo { None } else { store::position() };
+            if let Some((x, y)) = saved {
+                app.move_pet(POINT { x, y })?;
+                app.park_pet()?;
+            } else {
+                app.move_pet(POINT {
+                    x: area.right - px(240, k),
+                    y: area.bottom - px(222, k),
+                })?;
+            }
             app.check();
             app.refresh(true)?;
             ShowWindow(home, SW_SHOW);
@@ -790,6 +804,7 @@ impl App {
         self.v.settings = false;
         set_text(self.entry, "");
         self.motion = Some(Motion::new(animations_enabled()));
+        self.dock.park(self.dock.edge, Instant::now(), cursor());
         self.paint_pet()?;
         show(self.home, false);
         show(self.pet, true);
@@ -805,9 +820,51 @@ impl App {
         let s = self.pet_scale();
         let w = px(184, s);
         let h = px(179, s);
-        pos(self.pet, clamp(p, w, h), w, h, self.prefs.pin);
+        let area = work(POINT {
+            x: p.x + w / 2,
+            y: p.y + h / 2,
+        });
+        let p = POINT {
+            x: p.x.clamp(area.left, (area.right - w).max(area.left)),
+            y: p.y.clamp(area.top, (area.bottom - h).max(area.top)),
+        };
+        pos(self.pet, p, w, h, self.prefs.pin);
         if self.placement.is_some() {
             self.position_result(false)?
+        }
+        Ok(())
+    }
+    fn park_pet(&mut self) -> Result<()> {
+        let r = window(self.pet);
+        let area = work(POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        });
+        let edge = Edge::nearest(r, area, px(14, self.k));
+        if let Some(side) = edge {
+            self.move_pet(side.align(r, area, r.right - r.left, r.bottom - r.top))?;
+        }
+        self.dock.park(edge, Instant::now(), cursor());
+        Ok(())
+    }
+    fn refit_pet(&mut self) -> Result<()> {
+        let r = window(self.pet);
+        let k = self.pet_scale();
+        let p = if let Some(edge) = self.dock.edge {
+            let area = work(POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            });
+            edge.align(r, area, px(184, k), px(179, k))
+        } else {
+            POINT {
+                x: r.left,
+                y: r.top,
+            }
+        };
+        self.move_pet(p)?;
+        if self.motion.is_some() {
+            self.paint_pet()?;
         }
         Ok(())
     }
@@ -839,14 +896,23 @@ impl App {
         let Some(motion) = &mut self.motion else {
             return false;
         };
+        let now = Instant::now();
+        let idle = self.job.is_none() && self.placement.is_none();
+        let old_amount = self.dock.amount;
+        let dock_ms = self
+            .dock
+            .sample(now, idle && self.drag.is_none(), motion.enabled());
+        if self.dock.amount > 0. {
+            self.set_motion_timer(dock_ms);
+            return old_amount != self.dock.amount;
+        }
         let previous = motion.pose;
-        let ms = motion.sample(
-            Instant::now(),
-            self.job.is_none() && self.placement.is_none(),
-            self.drag.as_ref().is_some_and(|d| d.moved),
-        );
-        let changed = motion.pose != previous;
-        self.set_motion_timer(ms);
+        let ms = motion.sample(now, idle, self.drag.as_ref().is_some_and(|d| d.moved));
+        let changed = motion.pose != previous || old_amount > 0.;
+        self.set_motion_timer(match (ms, dock_ms) {
+            (0, n) | (n, 0) => n,
+            (a, b) => a.min(b),
+        });
         changed
     }
     fn animate(&mut self) -> Result<()> {
@@ -873,9 +939,15 @@ impl App {
         };
         let elapsed = self.begin.unwrap_or(self.started).elapsed();
         let pose = self.motion.as_ref().map(|m| m.pose).unwrap_or_default();
-        let c = state
-            .paint(&self.art, self.pet_scale(), elapsed, self.demo, pose)
-            .ok_or(FAILURE)?;
+        let c = if let Some(edge) = self.dock.edge
+            && self.dock.amount > 0.
+            && state == Pet::Idle
+        {
+            Pet::peek(&self.art, self.pet_scale(), edge, self.dock.amount)
+        } else {
+            state.paint(&self.art, self.pet_scale(), elapsed, self.demo, pose)
+        }
+        .ok_or(FAILURE)?;
         if !c.finish().ok_or(FAILURE)?.layered(self.pet) {
             return Err(FAILURE);
         }
@@ -1244,15 +1316,16 @@ impl App {
             });
         let prefs_result = self.v.draft.save();
         if prefs_result.is_ok() {
-            if self.prefs.size != self.v.draft.size {
+            let resized = self.prefs.size != self.v.draft.size;
+            if resized {
                 self.art = pet_art(pet_scale(self.k, self.v.draft.size))?;
             }
             self.prefs = self.v.draft;
-            let r = window(self.pet);
-            self.move_pet(POINT {
-                x: r.left,
-                y: r.top,
-            })?;
+            self.refit_pet()?;
+            if resized && self.dock.edge.is_some() {
+                let r = window(self.pet);
+                store::save_position(r.left, r.top);
+            }
         }
         let key_ok = key_result.is_ok();
         let msg = match key_result {
@@ -1384,6 +1457,7 @@ impl App {
             Test => return self.test_key(),
             Dismiss => {
                 self.dismiss();
+                self.dock.leave(Instant::now(), cursor());
                 return self.paint_pet();
             }
             Copy => {
@@ -1484,20 +1558,24 @@ impl App {
                         moved: false,
                     });
                     SetCapture(self.pet);
+                    self.animate()?;
                 }
                 WM_TIMER if m.wParam == MOTION_TIMER => self.animate()?,
                 CAPTURE_LOST => {
                     if GetCapture() != self.pet && self.drag.take().is_some() {
-                        self.animate()?
+                        self.park_pet()?;
+                        self.paint_pet()?
                     }
                 }
                 WM_MOUSELEAVE => {
+                    self.dock.leave(Instant::now(), cursor());
                     if let Some(motion) = &mut self.motion {
                         motion.hovered = false;
                         self.animate()?;
                     }
                 }
                 WM_MOUSEMOVE => {
+                    let reveal = self.drag.is_none() && self.dock.hover(mouse_position(m));
                     if let Some(motion) = &mut self.motion
                         && !motion.hovered
                     {
@@ -1508,6 +1586,11 @@ impl App {
                             dwHoverTime: 0,
                         };
                         motion.hovered = TrackMouseEvent(&mut track) != 0;
+                        if !motion.hovered {
+                            self.dock.leave(Instant::now(), cursor());
+                        }
+                        self.animate()?;
+                    } else if reveal {
                         self.animate()?;
                     }
                     if let Some(d) = &mut self.drag {
@@ -1537,7 +1620,8 @@ impl App {
                         if !d.moved {
                             self.clicked()?
                         } else {
-                            self.animate()?;
+                            self.park_pet()?;
+                            self.paint_pet()?;
                             if !self.demo {
                                 let r = window(self.pet);
                                 store::save_position(r.left, r.top)
@@ -1631,11 +1715,7 @@ impl App {
                     }
                 }
                 SCREEN => {
-                    let r = window(self.pet);
-                    self.move_pet(POINT {
-                        x: r.left,
-                        y: r.top,
-                    })?;
+                    self.refit_pet()?;
                     let r = window(self.home);
                     if IsIconic(self.home) == 0 {
                         let w = r.right - r.left;
@@ -1930,6 +2010,43 @@ mod tests {
         assert_eq!(Feedback::Error.pet(), Pet::Retry);
         assert_eq!(Feedback::Failed.pet(), Pet::Complete);
     }
+    #[test]
+    fn edge_peeks_leave_a_small_visible_target_and_transparent_center() {
+        for k in [0.42, 0.84, 1., 1.2, 1.5, 2., 3.6] {
+            let art = pet_art(k).unwrap();
+            for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+                let frame = Pet::peek(&art, k, edge, 1.).unwrap();
+                let w = frame.img.width() as usize;
+                let h = frame.img.height() as usize;
+                let mut visible = 0;
+                let mut contact = 0;
+                for (i, p) in frame.img.pixels().iter().enumerate() {
+                    if p.alpha() < 128 {
+                        continue;
+                    }
+                    visible += 1;
+                    let x = i % w;
+                    let y = i / w;
+                    let distance = match edge {
+                        Edge::Left => x,
+                        Edge::Right => w - 1 - x,
+                        Edge::Top => y,
+                        Edge::Bottom => h - 1 - y,
+                    };
+                    if distance == 0 {
+                        contact += 1;
+                    }
+                    assert!(distance < px(68, k) as usize);
+                }
+                assert!(
+                    visible > w * h / 14 && visible < w * h / 5,
+                    "{edge:?} {k} {visible}"
+                );
+                assert!(contact > px(30, k) as usize);
+            }
+        }
+    }
+
     #[test]
     fn pet_motion_preserves_the_badge_and_frame_edges() {
         use crate::motion::{Eyes, Pose};
