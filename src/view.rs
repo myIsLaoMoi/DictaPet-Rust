@@ -4,7 +4,7 @@ use crate::{
 };
 use tiny_skia::Pixmap;
 mod floating;
-pub use floating::{Bubble, Feedback, Pet};
+pub use floating::{Artwork, Bubble, Feedback, Pet};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Action {

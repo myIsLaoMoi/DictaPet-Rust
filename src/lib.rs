@@ -269,6 +269,8 @@ pub fn run_self_check() -> serde_json::Value {
     let a = audio_info();
     let assets_ok = [
         include_bytes!("../assets/idle.png").as_slice(),
+        include_bytes!("../assets/blink-half.png"),
+        include_bytes!("../assets/blink-closed.png"),
         include_bytes!("../assets/speaking.png"),
         include_bytes!("../assets/settings.png"),
         include_bytes!("../assets/portrait.png"),

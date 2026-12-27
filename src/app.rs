@@ -2,11 +2,12 @@
 //! enqueue commands; window state changes happen back in the message loop.
 use crate::{
     draw::*,
+    motion::{Motion, TRANSITION_MS},
     session::{Event, Job},
     store::{self, CopyRecord, Key, Prefs},
     view::{
         Action::{self, *},
-        Auth, Bubble, Button, ENTRY_RECT, Feedback, Layout, Pet, View,
+        Artwork, Auth, Bubble, Button, ENTRY_RECT, Feedback, Layout, Pet, View,
     },
 };
 use std::{
@@ -31,6 +32,8 @@ const CANCEL: u32 = WM_APP + 5;
 const ENTRY_CHANGED: u32 = WM_APP + 6;
 const ENTRY_FOCUS: u32 = WM_APP + 7;
 const EDITOR_CHANGED: u32 = WM_APP + 8;
+const CAPTURE_LOST: u32 = WM_APP + 9;
+const MOTION_TIMER: usize = 3;
 const SWITCH_TIMER: usize = 2;
 const KEY_INPUT: i32 = 2;
 const FAILURE: &str = "无法创建窗口或加载界面资源，请关闭其他程序后重试。";
@@ -79,6 +82,18 @@ fn cursor() -> POINT {
         GetCursorPos(&mut p);
     }
     p
+}
+fn mouse_position(m: &MSG) -> POINT {
+    // Use the event coordinates, including negative offsets during capture.
+    let mut point = POINT {
+        x: m.lParam as i16 as i32,
+        y: (m.lParam >> 16) as i16 as i32,
+    };
+    if unsafe { ClientToScreen(m.hwnd, &mut point) } == 0 {
+        cursor()
+    } else {
+        point
+    }
 }
 fn window(h: HWND) -> RECT {
     let mut r = RECT::default();
@@ -376,6 +391,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PostMessageW(h, CANCEL, 0, 0);
                 0
             }
+            WM_CAPTURECHANGED => {
+                PostMessageW(h, CAPTURE_LOST, 0, 0);
+                0
+            }
             WM_DISPLAYCHANGE => {
                 PostMessageW(h, SCREEN, 0, 0);
                 0
@@ -462,12 +481,34 @@ fn image(bytes: &[u8]) -> Result<Pixmap> {
 fn pet_scale(k: f32, size: usize) -> f32 {
     k * [0.84, 1., 1.20][size]
 }
-fn pet_art(k: f32) -> Result<[Pixmap; 2]> {
-    let sprite = |bytes: &[u8]| Pet::sprite(&image(bytes)?, k).ok_or(FAILURE);
-    Ok([
-        sprite(include_bytes!("../assets/idle.png"))?,
-        sprite(include_bytes!("../assets/speaking.png"))?,
-    ])
+fn pet_art(k: f32) -> Result<Artwork> {
+    let idle = image(include_bytes!("../assets/idle.png"))?;
+    let sprite = |source: &Pixmap| Pet::sprite(source, k).ok_or(FAILURE);
+    let blink = |patch: &[u8]| {
+        let mut layer = idle.clone();
+        layer.draw_pixmap(
+            132,
+            206,
+            image(patch)?.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        sprite(&layer)
+    };
+    Ok(Artwork {
+        open: sprite(&idle)?,
+        half: blink(include_bytes!("../assets/blink-half.png"))?,
+        closed: blink(include_bytes!("../assets/blink-closed.png"))?,
+        speaking: sprite(&image(include_bytes!("../assets/speaking.png"))?)?,
+    })
+}
+fn animations_enabled() -> bool {
+    let mut enabled = 1i32;
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0);
+    }
+    enabled != 0
 }
 fn bg(bytes: &[u8], k: f32) -> Result<Pixmap> {
     let mut c = Canvas::new(760, 528, k).ok_or(FAILURE)?;
@@ -529,7 +570,9 @@ struct App {
     k: f32,
     backgrounds: [Pixmap; 2],
     portrait: Pixmap,
-    art: [Pixmap; 2],
+    art: Artwork,
+    motion: Option<Motion>,
+    motion_interval: u32,
     v: View,
     prefs: Prefs,
     demo: bool,
@@ -608,6 +651,8 @@ impl App {
                     bg(include_bytes!("../assets/home.png"), k)?,
                     bg(include_bytes!("../assets/settings.png"), k)?,
                 ],
+                motion: None,
+                motion_interval: 0,
                 art: pet_art(pet_scale(k, prefs.size))?,
                 portrait: image(include_bytes!("../assets/portrait.png"))?,
                 v,
@@ -697,7 +742,7 @@ impl App {
     }
     fn launcher(&mut self, settings: bool) -> Result<()> {
         self.cancel();
-        self.drag = None;
+        self.stop_motion();
         self.v.settings = settings;
         self.v.focused = false;
         self.v.draft = self.prefs;
@@ -736,6 +781,7 @@ impl App {
         self.v.notice.clear();
         self.v.settings = false;
         set_text(self.entry, "");
+        self.motion = Some(Motion::new(animations_enabled()));
         self.paint_pet()?;
         show(self.home, false);
         show(self.pet, true);
@@ -757,7 +803,55 @@ impl App {
         }
         Ok(())
     }
-    fn paint_pet(&self) -> Result<()> {
+    fn stop_motion(&mut self) {
+        self.motion = None;
+        self.set_motion_timer(0);
+        if self.drag.take().is_some() {
+            unsafe {
+                if GetCapture() == self.pet {
+                    ReleaseCapture();
+                }
+            }
+        }
+    }
+    fn set_motion_timer(&mut self, ms: u32) {
+        if ms == self.motion_interval {
+            return;
+        }
+        unsafe {
+            if ms == 0 {
+                KillTimer(self.pet, MOTION_TIMER);
+            } else if SetTimer(self.pet, MOTION_TIMER, ms, None) == 0 {
+                return;
+            }
+        }
+        self.motion_interval = ms;
+    }
+    fn sample_motion(&mut self) -> bool {
+        let Some(motion) = &mut self.motion else {
+            return false;
+        };
+        let previous = motion.pose;
+        let ms = motion.sample(
+            Instant::now(),
+            self.job.is_none() && self.placement.is_none(),
+            self.drag.as_ref().is_some_and(|d| d.moved),
+        );
+        let changed = motion.pose != previous;
+        self.set_motion_timer(ms);
+        changed
+    }
+    fn animate(&mut self) -> Result<()> {
+        if self.sample_motion() {
+            self.draw_pet()?;
+        }
+        Ok(())
+    }
+    fn paint_pet(&mut self) -> Result<()> {
+        self.sample_motion();
+        self.draw_pet()
+    }
+    fn draw_pet(&self) -> Result<()> {
         let state = if self.processing {
             Pet::Processing
         } else if self.begin.is_some() {
@@ -770,7 +864,10 @@ impl App {
             Pet::Idle
         };
         let elapsed = self.begin.unwrap_or(self.started).elapsed();
-        let c = state.paint(&self.art, self.pet_scale(), elapsed, self.demo);
+        let pose = self.motion.as_ref().map(|m| m.pose).unwrap_or_default();
+        let c = state
+            .paint(&self.art, self.pet_scale(), elapsed, self.demo, pose)
+            .ok_or(FAILURE)?;
         if !c.finish().ok_or(FAILURE)?.layered(self.pet) {
             return Err(FAILURE);
         }
@@ -1295,7 +1392,7 @@ impl App {
                 WM_LBUTTONDOWN => {
                     let r = window(self.pet);
                     self.drag = Some(PetDrag {
-                        start: cursor(),
+                        start: mouse_position(m),
                         origin: POINT {
                             x: r.left,
                             y: r.top,
@@ -1304,9 +1401,33 @@ impl App {
                     });
                     SetCapture(self.pet);
                 }
+                WM_TIMER if m.wParam == MOTION_TIMER => self.animate()?,
+                CAPTURE_LOST => {
+                    if GetCapture() != self.pet && self.drag.take().is_some() {
+                        self.animate()?
+                    }
+                }
+                WM_MOUSELEAVE => {
+                    if let Some(motion) = &mut self.motion {
+                        motion.hovered = false;
+                        self.animate()?;
+                    }
+                }
                 WM_MOUSEMOVE => {
+                    if let Some(motion) = &mut self.motion
+                        && !motion.hovered
+                    {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as _,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.pet,
+                            dwHoverTime: 0,
+                        };
+                        motion.hovered = TrackMouseEvent(&mut track) != 0;
+                        self.animate()?;
+                    }
                     if let Some(d) = &mut self.drag {
-                        let p = cursor();
+                        let p = mouse_position(m);
                         let dx = p.x - d.start.x;
                         let dy = p.y - d.start.y;
                         d.moved |= dx.abs() + dy.abs() > 5;
@@ -1315,7 +1436,14 @@ impl App {
                                 x: d.origin.x + dx,
                                 y: d.origin.y + dy,
                             };
-                            self.move_pet(p)?
+                            if let Some(motion) = &mut self.motion {
+                                motion.drag(dx as f32 / pet_scale(self.k, self.prefs.size));
+                            }
+                            self.move_pet(p)?;
+                            // Move the window immediately, but coalesce rapid tilt changes.
+                            if self.motion_interval != TRANSITION_MS {
+                                self.animate()?;
+                            }
                         }
                     }
                 }
@@ -1324,9 +1452,12 @@ impl App {
                         ReleaseCapture();
                         if !d.moved {
                             self.clicked()?
-                        } else if !self.demo {
-                            let r = window(self.pet);
-                            store::save_position(r.left, r.top)
+                        } else {
+                            self.animate()?;
+                            if !self.demo {
+                                let r = window(self.pet);
+                                store::save_position(r.left, r.top)
+                            }
                         }
                     }
                 }
@@ -1502,6 +1633,7 @@ impl App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        self.stop_motion();
         self.cancel();
         unsafe {
             for h in [self.bubble, self.pet, self.home] {
@@ -1705,6 +1837,66 @@ mod tests {
         assert_eq!(Feedback::Failed.pet(), Pet::Complete);
     }
     #[test]
+    fn pet_motion_preserves_the_badge_and_frame_edges() {
+        use crate::motion::{Eyes, Pose};
+        for k in [0.42, 0.84, 1., 1.2, 1.5, 2., 3.6] {
+            let art = pet_art(k).unwrap();
+            let mut badge = None;
+            for (name, eyes, lift, tilt, sparkle) in [
+                ("open", Eyes::Open, 0., 0., 0.),
+                ("half", Eyes::Half, 1., 0., 0.),
+                ("closed", Eyes::Closed, 1., 0., 0.),
+                ("hover", Eyes::Open, 4., 0., 1.),
+                ("left", Eyes::Open, 0., -6., 0.),
+                ("right", Eyes::Open, 0., 6., 0.),
+            ] {
+                let frame = Pet::Idle
+                    .paint(
+                        &art,
+                        k,
+                        Default::default(),
+                        false,
+                        Pose {
+                            eyes,
+                            lift,
+                            tilt,
+                            sparkle,
+                        },
+                    )
+                    .unwrap();
+                let w = frame.img.width() as usize;
+                for row in frame.img.data().chunks_exact(w * 4) {
+                    assert!(
+                        row[3] < 18 && row[w * 4 - 1] < 18,
+                        "side clipping {name} {k}"
+                    );
+                }
+                let strip = frame
+                    .img
+                    .data()
+                    .chunks_exact(w * 4)
+                    .skip(px(145, k) as usize)
+                    .take(px(18, k) as usize)
+                    .flat_map(|row| {
+                        row[px(45, k) as usize * 4..px(139, k) as usize * 4]
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    &strip == badge.get_or_insert_with(|| strip.clone()),
+                    "badge shifted {name} {k}"
+                );
+                if k == 1.5 {
+                    frame
+                        .finish()
+                        .unwrap()
+                        .export(&format!("target/motion-{name}.png"));
+                }
+            }
+        }
+    }
+    #[test]
     fn pet_frames_render_at_all_sizes() {
         for k in [0.42, 0.84, 1., 1.2, 1.5, 2., 3.6] {
             let art = pet_art(k).unwrap();
@@ -1718,7 +1910,14 @@ mod tests {
                 Pet::CheckKey,
             ] {
                 let frame = state
-                    .paint(&art, k, std::time::Duration::from_millis(12600), false)
+                    .paint(
+                        &art,
+                        k,
+                        std::time::Duration::from_millis(12600),
+                        false,
+                        Default::default(),
+                    )
+                    .unwrap()
                     .finish()
                     .unwrap();
                 if k == 1. || k == 1.5 {

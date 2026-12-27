@@ -1,6 +1,8 @@
 //! The pet is a layered bitmap. The speech bubble hosts a native text editor.
 use super::*;
+use crate::motion::{Eyes, Pose};
 use std::time::Duration;
+use tiny_skia::{FilterQuality, PixmapPaint, Transform};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pet {
@@ -16,6 +18,35 @@ pub enum Pet {
 fn warning(c: &mut Canvas, x: i32, y: i32, ink: u32) {
     c.line(&[(x, y - 6), (x, y + 1)], ink, 2.4);
     c.rect([x - 1, y + 4, 3, 3], 1, ink);
+}
+
+pub struct Artwork {
+    pub open: Pixmap,
+    pub half: Pixmap,
+    pub closed: Pixmap,
+    pub speaking: Pixmap,
+}
+
+fn sparkle(c: &mut Canvas, x: i32, y: i32, r: i32, ink: u32) {
+    if r < 2 {
+        return;
+    }
+    let d = (r / 4).max(1);
+    let points = [
+        (x, y - r),
+        (x + d, y - d),
+        (x + r, y),
+        (x + d, y + d),
+        (x, y + r),
+        (x - d, y + d),
+        (x - r, y),
+        (x - d, y - d),
+        (x, y - r),
+    ];
+    c.line(&points, WHITE, 3.4);
+    c.line(&points, ink, 1.4);
+    c.line(&[(x, y - r + 1), (x, y + r - 1)], ink, 1.5);
+    c.line(&[(x - r + 1, y), (x + r - 1, y)], ink, 1.5);
 }
 
 impl Pet {
@@ -50,8 +81,53 @@ impl Pet {
         base.img.data_mut()[..layer.img.data().len()].copy_from_slice(layer.img.data());
         Some(base.img)
     }
-    pub fn paint(self, art: &[Pixmap; 2], k: f32, elapsed: Duration, demo: bool) -> Canvas {
-        let mut c = Canvas::from(&art[(self == Self::Recording) as usize], k);
+    pub fn paint(
+        self,
+        art: &Artwork,
+        k: f32,
+        elapsed: Duration,
+        demo: bool,
+        pose: Pose,
+    ) -> Option<Canvas> {
+        let source = match (self, pose.eyes) {
+            (Self::Recording, _) => &art.speaking,
+            (Self::Idle, Eyes::Half) => &art.half,
+            (Self::Idle, Eyes::Closed) => &art.closed,
+            _ => &art.open,
+        };
+        let mut c = if pose.lift == 0. && pose.tilt == 0. {
+            Canvas::from(source, k)
+        } else {
+            let mut frame = Canvas::new(184, 179, k)?;
+            // Anchor the torso just behind the badge. Rotate near the chin
+            // so that the hair and headdress stay inside the native window.
+            let stretch =
+                Transform::from_scale(1., 1. + pose.lift / 150.).post_translate(0., -pose.lift * k);
+            let rotation = Transform::from_rotate_at(pose.tilt, 92. * k, 106. * k);
+            frame.img.draw_pixmap(
+                0,
+                0,
+                source.as_ref(),
+                &PixmapPaint {
+                    quality: FilterQuality::Bilinear,
+                    ..Default::default()
+                },
+                stretch.post_concat(rotation),
+                None,
+            );
+            frame
+        };
+        if pose.sparkle > 0. {
+            sparkle(&mut c, 22, 46, (pose.sparkle * 9.).round() as i32, 0xffb734);
+            sparkle(&mut c, 32, 32, (pose.sparkle * 4.).round() as i32, 0xffd45a);
+            sparkle(
+                &mut c,
+                160,
+                55,
+                (pose.sparkle * 6.).round() as i32,
+                0x8796ff,
+            );
+        }
         let (w, start, end, label) = match self {
             Self::Idle => (112, 0x306df4, 0x6446ed, "点击说话"),
             Self::Opening => (
@@ -119,7 +195,7 @@ impl Pet {
                     WHITE,
                     true,
                 );
-                return c;
+                return Some(c);
             }
             Self::Opening | Self::Processing => {
                 for i in 0..3 {
@@ -131,7 +207,7 @@ impl Pet {
             Self::CheckKey | Self::Retry => warning(&mut c, a, y, WHITE),
         }
         c.label([x + 29, y - 15, w - 39, 30], label, 14, true, WHITE, true);
-        c
+        Some(c)
     }
 }
 
