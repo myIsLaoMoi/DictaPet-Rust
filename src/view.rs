@@ -3,6 +3,8 @@ use crate::{
     store::{Key, Prefs},
 };
 use tiny_skia::Pixmap;
+mod floating;
+pub use floating::{Bubble, Feedback, Pet};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Action {
@@ -73,15 +75,12 @@ impl Layout {
         let [x, y, w, h] = b;
         let cy = y + h / 2;
         let r = if h >= 48 || id == Save { 14 } else { 11 };
-        let primary = matches!(id, Start | Save | Copy);
+        let primary = matches!(id, Start | Save);
         let ink = if primary {
-            if id == Copy {
-                c.rect([x + 1, y + 3, w - 2, h], r, 0xc3d2fa);
-            }
-            let (a, z) = match (id, hot) {
-                (Copy, false) => (0x3976fb, 0x5449ed),
-                (_, true) => (0x285de9, 0x5335ed),
-                _ => (0x357afb, 0x6a50f6),
+            let (a, z) = if hot {
+                (0x285de9, 0x5335ed)
+            } else {
+                (0x357afb, 0x6a50f6)
             };
             c.shade(b, r, a, z);
             WHITE
@@ -453,35 +452,6 @@ impl Layout {
             self.paint
                 .label([132, 471, 456, 48], message, 14, false, notice_ink, true);
         }
-    }
-    pub fn bubble(k: f32, hover: Option<Action>, error: bool, info: &str) -> Option<Self> {
-        let mut ui = Self {
-            paint: Canvas::new(438, 205, k)?,
-            buttons: vec![],
-            hover,
-        };
-        let c = &mut ui.paint;
-        c.img.fill(color(0xc4d6fa));
-        c.shade([1, 1, 436, 203], 20, WHITE, 0xf2f7ff);
-        c.rect([19, 21, 8, 8], 4, if error { 0xe58844 } else { BLUE });
-        c.left(
-            [36, 25, 340],
-            if error {
-                "暂时无法识别"
-            } else {
-                "识别结果"
-            },
-            16,
-            true,
-            NAVY,
-        );
-        c.rect([15, 48, 408, 96], 12, WHITE);
-        c.left([22, 173, 286], info, 13, false, MUTED);
-        ui.icon(Dismiss, [389, 8, 34, 34], Icon::Close);
-        if !error {
-            ui.button(Copy, [319, 155, 101, 35], "复制")
-        }
-        Some(ui)
     }
 }
 #[derive(Default, Clone, Copy, PartialEq, Debug)]

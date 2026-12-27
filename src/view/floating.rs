@@ -1,0 +1,285 @@
+//! The pet is a layered bitmap. The speech bubble hosts a native text editor.
+use super::*;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pet {
+    Idle,
+    Opening,
+    Recording,
+    Processing,
+    Complete,
+    Retry,
+    CheckKey,
+}
+
+fn warning(c: &mut Canvas, x: i32, y: i32, ink: u32) {
+    c.line(&[(x, y - 6), (x, y + 1)], ink, 2.4);
+    c.rect([x - 1, y + 4, 3, 3], 1, ink);
+}
+
+impl Pet {
+    // Cache the scaled artwork once per size. Halving in steps averages adjacent
+    // pixels instead of skipping over fine outlines on small sprites.
+    pub fn sprite(source: &Pixmap, k: f32) -> Option<Pixmap> {
+        let w = px(184, k);
+        let h = px(159, k);
+        let mut factor = 1;
+        while w * factor * 2 <= source.width() as i32 {
+            factor *= 2;
+        }
+        let mut layer = Canvas::new(w * factor, h * factor, 1.)?;
+        layer.image(source, [0, 0, w * factor, h * factor]);
+        while factor > 1 {
+            factor /= 2;
+            let mut half = Canvas::new(w * factor, h * factor, 1.)?;
+            half.img.draw_pixmap(
+                0,
+                0,
+                layer.img.as_ref(),
+                &tiny_skia::PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bilinear,
+                    ..Default::default()
+                },
+                tiny_skia::Transform::from_scale(0.5, 0.5),
+                None,
+            );
+            layer = half;
+        }
+        let mut base = Canvas::new(184, 179, k)?;
+        base.img.data_mut()[..layer.img.data().len()].copy_from_slice(layer.img.data());
+        Some(base.img)
+    }
+    pub fn paint(self, art: &[Pixmap; 2], k: f32, elapsed: Duration, demo: bool) -> Canvas {
+        let mut c = Canvas::from(&art[(self == Self::Recording) as usize], k);
+        let (w, start, end, label) = match self {
+            Self::Idle => (112, 0x306df4, 0x6446ed, "点击说话"),
+            Self::Opening => (
+                136,
+                0x4069e5,
+                0x6251da,
+                if demo {
+                    "准备演示"
+                } else {
+                    "打开麦克风"
+                },
+            ),
+            Self::Recording => (
+                158,
+                0xe54365,
+                0xcc2b56,
+                if demo { "演示中" } else { "录音中" },
+            ),
+            Self::Processing => (124, 0x6650e9, 0x8a3ed5, "正在识别"),
+            Self::Complete => (112, 0x00867d, 0x087965, "识别完成"),
+            Self::Retry => (112, 0xc75a26, 0xbc421f, "点击重试"),
+            Self::CheckKey => (112, 0xc75a26, 0xbc421f, "检查密钥"),
+        };
+        let x = (184 - w) / 2;
+        let y = 154;
+        c.rect([x - 3, y - 18, w + 6, 36], 18, WHITE);
+        c.shade([x, y - 15, w, 30], 15, start, end);
+        let a = x + 20;
+        let phase = elapsed.as_secs_f32();
+        match self {
+            Self::Idle => {
+                c.rect([a - 3, y - 8, 6, 10], 3, WHITE);
+                c.line(
+                    &[
+                        (a - 6, y - 2),
+                        (a - 6, y + 1),
+                        (a - 4, y + 4),
+                        (a, y + 5),
+                        (a + 4, y + 4),
+                        (a + 6, y + 1),
+                        (a + 6, y - 2),
+                    ],
+                    WHITE,
+                    1.5,
+                );
+                c.line(&[(a, y + 5), (a, y + 8)], WHITE, 1.6);
+            }
+            Self::Recording => {
+                // Activity indicator only. The capture process still owns all audio.
+                for i in 0..5 {
+                    let h = 2
+                        + ((phase * 10. + i as f32 * 1.25).sin().abs()
+                            * (6 - (i - 2_i32).abs()) as f32)
+                            .round() as i32;
+                    c.rect([x + 12 + i * 5, y - h, 3, 2 * h], 1, WHITE);
+                }
+                let t = elapsed.as_secs();
+                c.label([x + 39, y - 15, 49, 30], label, 14, true, WHITE, true);
+                c.rect([x + 93, y - 7, 1, 14], 0, 0xff9eb5);
+                c.label(
+                    [x + 97, y - 15, 55, 30],
+                    &format!("{:02}:{:02}", t / 60, t % 60),
+                    14,
+                    true,
+                    WHITE,
+                    true,
+                );
+                return c;
+            }
+            Self::Opening | Self::Processing => {
+                for i in 0..3 {
+                    let dy = ((phase * 7. - i as f32 * 1.4).sin() * 3.).round() as i32;
+                    c.rect([a - 7 + i * 6, y - 2 + dy, 4, 4], 2, WHITE);
+                }
+            }
+            Self::Complete => checkmark(&mut c, a, y, WHITE),
+            Self::CheckKey | Self::Retry => warning(&mut c, a, y, WHITE),
+        }
+        c.label([x + 29, y - 15, w - 39, 30], label, 14, true, WHITE, true);
+        c
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feedback {
+    Ready,
+    Automatic,
+    Copied,
+    Edited,
+    Empty,
+    Failed,
+    Demo,
+    Error,
+    Rejected,
+}
+impl Feedback {
+    pub fn error(self) -> bool {
+        matches!(self, Self::Error | Self::Rejected)
+    }
+    pub fn pet(self) -> Pet {
+        match self {
+            Self::Rejected => Pet::CheckKey,
+            Self::Error => Pet::Retry,
+            _ => Pet::Complete,
+        }
+    }
+    fn hint(self) -> (&'static str, u32) {
+        match self {
+            Self::Ready => ("可直接编辑文字，按 Esc 关闭", SECONDARY),
+            Self::Automatic => ("已自动复制，修改后请重新复制", TEAL),
+            Self::Copied => ("已复制到剪贴板", TEAL),
+            Self::Edited => ("已编辑，点击复制最新文字", BLUE),
+            Self::Empty => ("请先输入要复制的文字", WARN),
+            Self::Failed => ("复制失败，请重试", WARN),
+            Self::Demo => ("离线演示不会改写剪贴板", SECONDARY),
+            Self::Error => ("点击桌宠可重新录音", WARN),
+            Self::Rejected => ("点击桌宠打开设置，检查 API Key", WARN),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bubble {
+    pub width: i32,
+    pub editor_height: i32,
+    pub below: bool,
+}
+impl Bubble {
+    pub const TAIL: i32 = 11;
+    const FRAME: i32 = 132;
+    pub fn height(self) -> i32 {
+        Self::FRAME + self.editor_height + Self::TAIL
+    }
+    pub fn editor(self) -> Box2 {
+        [29, self.top() + 61, self.width - 58, self.editor_height]
+    }
+    fn top(self) -> i32 {
+        if self.below { Self::TAIL } else { 0 }
+    }
+}
+impl Layout {
+    pub fn bubble(k: f32, hover: Option<Action>, b: Bubble, state: Feedback) -> Option<Self> {
+        let mut ui = Self {
+            paint: Canvas::new(b.width, b.height(), k)?,
+            buttons: vec![],
+            hover,
+        };
+        let c = &mut ui.paint;
+        let err = state.error();
+        let w = b.width;
+        let y = b.top();
+        let footer = y + 102 + b.editor_height;
+        let (accent, tint, edge) = if err {
+            (0xc45a26, 0xfff0e6, 0xf9dfcb)
+        } else {
+            (TEAL, 0xe0f8f1, 0xd9e4fc)
+        };
+        // The window region clips the white background to the body and pointer.
+        c.img.fill(color(WHITE));
+        c.rect([18, y + 13, 26, 26], 13, tint);
+        if err {
+            warning(c, 31, y + 26, accent)
+        } else {
+            checkmark(c, 31, y + 26, accent)
+        }
+        c.left(
+            [53, y + 26, w - 112],
+            if err {
+                "暂时无法识别"
+            } else {
+                "识别结果"
+            },
+            17,
+            true,
+            INK,
+        );
+        c.rect([16, y + 49, w - 32, b.editor_height + 24], 13, edge);
+        c.rect([17, y + 50, w - 34, b.editor_height + 22], 12, WHITE);
+        let (info, ink) = state.hint();
+        c.left(
+            [21, footer, if err { w - 42 } else { w - 154 }],
+            info,
+            13,
+            false,
+            ink,
+        );
+        if !err {
+            let done = matches!(state, Feedback::Automatic | Feedback::Copied);
+            let hot = hover == Some(Copy);
+            let x = w - 127;
+            let rect = [x, footer - 17, 110, 34];
+            let (a, z, label) = match (done, hot) {
+                (true, true) => (0x007267, 0x006352, "已复制"),
+                (true, false) => (0x00897d, 0x087760, "已复制"),
+                (false, true) => (0x265adf, 0x5538e7, "复制"),
+                (false, false) => (0x3475f8, 0x6449f2, "复制"),
+            };
+            c.shade(rect, 11, a, z);
+            if done {
+                checkmark(c, x + 24, footer, WHITE)
+            } else {
+                c.line(
+                    &[
+                        (x + 26, footer + 3),
+                        (x + 23, footer + 3),
+                        (x + 23, footer - 7),
+                        (x + 32, footer - 7),
+                        (x + 32, footer - 4),
+                    ],
+                    WHITE,
+                    1.5,
+                );
+                c.line(
+                    &[
+                        (x + 27, footer - 3),
+                        (x + 36, footer - 3),
+                        (x + 36, footer + 7),
+                        (x + 27, footer + 7),
+                        (x + 27, footer - 3),
+                    ],
+                    WHITE,
+                    1.5,
+                );
+            }
+            c.label([x + 37, footer - 17, 56, 34], label, 14, true, WHITE, true);
+            ui.buttons.push(Button(Copy, rect, label));
+        }
+        ui.icon(Dismiss, [w - 48, y + 9, 34, 34], Icon::Close);
+        Some(ui)
+    }
+}

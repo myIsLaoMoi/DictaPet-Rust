@@ -6,7 +6,7 @@ use crate::{
     store::{self, CopyRecord, Key, Prefs},
     view::{
         Action::{self, *},
-        Auth, Button, ENTRY_RECT, Layout, View,
+        Auth, Bubble, Button, ENTRY_RECT, Feedback, Layout, Pet, View,
     },
 };
 use std::{
@@ -30,6 +30,7 @@ const SCREEN: u32 = WM_APP + 4;
 const CANCEL: u32 = WM_APP + 5;
 const ENTRY_CHANGED: u32 = WM_APP + 6;
 const ENTRY_FOCUS: u32 = WM_APP + 7;
+const EDITOR_CHANGED: u32 = WM_APP + 8;
 const SWITCH_TIMER: usize = 2;
 const KEY_INPUT: i32 = 2;
 const FAILURE: &str = "无法创建窗口或加载界面资源，请关闭其他程序后重试。";
@@ -131,6 +132,111 @@ fn round(h: HWND, w: i32, height: i32, r: i32) {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Placement {
+    layout: Bubble,
+    x: i32,
+    y: i32,
+    tip: i32,
+}
+impl Placement {
+    fn width(area: RECT, k: f32) -> i32 {
+        (((area.right - area.left) as f32 / k).floor() as i32).clamp(300, 438)
+    }
+    fn fit(pet: RECT, area: RECT, k: f32, lines: i32, line_height: i32) -> Self {
+        let gap = px(4, k);
+        let above = pet.top - area.top - gap;
+        let below = area.bottom - pet.bottom - gap;
+        let width = Self::width(area, k);
+        let mut layout = Bubble {
+            width,
+            editor_height: 0,
+            below: false,
+        };
+        let height = |n: i32| ((n * line_height + 2) as f32 / k).ceil() as i32;
+        let mut rows = lines.clamp(1, 7);
+        layout.editor_height = height(rows);
+        layout.below = above < px(layout.height(), k) && below > above;
+        while rows > 1 && px(layout.height(), k) > above.max(below) {
+            rows -= 1;
+            layout.editor_height = height(rows);
+        }
+        let h = px(layout.height(), k);
+        let w = px(width, k);
+        let center = (pet.left + pet.right) / 2;
+        let x = (center - w / 2).clamp(area.left, (area.right - w).max(area.left));
+        let y = if layout.below {
+            pet.bottom + gap
+        } else {
+            pet.top - gap - h
+        };
+        let y = y.clamp(area.top, (area.bottom - h).max(area.top));
+        let tip = (center - x).clamp(px(34, k), w - px(34, k));
+        Self { layout, x, y, tip }
+    }
+    fn shape(self, hwnd: HWND, k: f32) -> Result<()> {
+        let w = px(self.layout.width, k);
+        let h = px(self.layout.height(), k);
+        let d = px(Bubble::TAIL, k);
+        let r = px(36, k);
+        let (top, bottom, base, end) = if self.layout.below {
+            (d, h, d + 1, 0)
+        } else {
+            (0, h - d, h - d - 1, h)
+        };
+        let points = [
+            POINT {
+                x: self.tip - px(12, k),
+                y: base,
+            },
+            POINT {
+                x: self.tip,
+                y: end,
+            },
+            POINT {
+                x: self.tip + px(12, k),
+                y: base,
+            },
+        ];
+        unsafe {
+            let region = CreateRoundRectRgn(0, top, w + 1, bottom + 1, r, r);
+            if region.is_null() {
+                return Err(FAILURE);
+            }
+            let tail = CreatePolygonRgn(points.as_ptr(), 3, WINDING);
+            let ok = !tail.is_null() && CombineRgn(region, region, tail, RGN_OR) != 0;
+            if !tail.is_null() {
+                DeleteObject(tail);
+            }
+            // Windows takes ownership only on a successful SetWindowRgn.
+            if !ok || SetWindowRgn(hwnd, region, 1) == 0 {
+                DeleteObject(region);
+                return Err(FAILURE);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn text_height(font: HFONT, k: f32) -> i32 {
+    unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return px(23, k);
+        }
+        let old = SelectObject(dc, font);
+        let mut metrics = TEXTMETRICW::default();
+        GetTextMetricsW(dc, &mut metrics);
+        SelectObject(dc, old);
+        ReleaseDC(null_mut(), dc);
+        if metrics.tmHeight > 0 {
+            metrics.tmHeight
+        } else {
+            px(23, k)
+        }
+    }
+}
+
 fn render(h: HWND, mut layout: Layout, k: f32, reset: bool) -> Result<()> {
     let bitmap = layout.paint.finish().ok_or(FAILURE)?;
     for Button(_, b, _) in &mut layout.buttons {
@@ -241,6 +347,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 GetStockObject(WHITE_BRUSH) as _
             }
             WM_ERASEBKGND => 1,
+            WM_COMMAND
+                if w & 0xffff == 1 && w >> 16 == EN_CHANGE as usize && IsWindowVisible(h) != 0 =>
+            {
+                PostMessageW(h, EDITOR_CHANGED, 0, 0);
+                0
+            }
             WM_COMMAND if w & 0xffff == KEY_INPUT as usize && w >> 16 == EN_CHANGE as usize => {
                 PostMessageW(h, ENTRY_CHANGED, 0, 0);
                 0
@@ -312,7 +424,7 @@ fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, key: bool) -> Result<HWND> {
         let style = if key {
             (ES_PASSWORD | ES_AUTOHSCROLL) as u32
         } else {
-            (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL
+            (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
         };
         let e = CreateWindowExW(
             0,
@@ -346,6 +458,16 @@ fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, key: bool) -> Result<HWND> {
 }
 fn image(bytes: &[u8]) -> Result<Pixmap> {
     Pixmap::decode_png(bytes).map_err(|_| FAILURE)
+}
+fn pet_scale(k: f32, size: usize) -> f32 {
+    k * [0.84, 1., 1.20][size]
+}
+fn pet_art(k: f32) -> Result<[Pixmap; 2]> {
+    let sprite = |bytes: &[u8]| Pet::sprite(&image(bytes)?, k).ok_or(FAILURE);
+    Ok([
+        sprite(include_bytes!("../assets/idle.png"))?,
+        sprite(include_bytes!("../assets/speaking.png"))?,
+    ])
 }
 fn bg(bytes: &[u8], k: f32) -> Result<Pixmap> {
     let mut c = Canvas::new(760, 528, k).ok_or(FAILURE)?;
@@ -419,9 +541,10 @@ struct App {
     begin: Option<Instant>,
     processing: bool,
     clipboard: Option<CopyRecord>,
-    error: bool,
-    info: String,
-    visible: bool,
+    feedback: Feedback,
+    placement: Option<Placement>,
+    line_height: i32,
+    started: Instant,
 }
 impl App {
     fn create(class: &[u16], demo: bool) -> Result<Self> {
@@ -449,13 +572,7 @@ impl App {
                 1,
                 1,
             )?;
-            let bubble = make(
-                class,
-                "VoicePet · 识别结果",
-                float_style,
-                px(438, k),
-                px(205, k),
-            )?;
+            let bubble = make(class, "VoicePet · 识别结果", float_style, 1, 1)?;
             pos(
                 home,
                 POINT {
@@ -467,10 +584,9 @@ impl App {
                 false,
             );
             round(home, w, h, px(22, k));
-            round(bubble, px(438, k), px(205, k), px(20, k));
             let font = font(px(16, k), false);
             let entry = edit(home, ENTRY_RECT, k, font, true)?;
-            let editor = edit(bubble, [25, 58, 386, 76], k, font, false)?;
+            let editor = edit(bubble, [29, 61, 380, 48], k, font, false)?;
             let prefs = if demo {
                 Prefs::default()
             } else {
@@ -492,10 +608,7 @@ impl App {
                     bg(include_bytes!("../assets/home.png"), k)?,
                     bg(include_bytes!("../assets/settings.png"), k)?,
                 ],
-                art: [
-                    image(include_bytes!("../assets/idle.png"))?,
-                    image(include_bytes!("../assets/speaking.png"))?,
-                ],
+                art: pet_art(pet_scale(k, prefs.size))?,
                 portrait: image(include_bytes!("../assets/portrait.png"))?,
                 v,
                 prefs,
@@ -508,13 +621,14 @@ impl App {
                 begin: None,
                 processing: false,
                 clipboard: None,
-                error: false,
-                info: String::new(),
-                visible: false,
+                feedback: Feedback::Ready,
+                placement: None,
+                line_height: text_height(font, k),
+                started: Instant::now(),
             };
             let (x, y) = if demo { None } else { store::position() }
                 .unwrap_or((area.right - px(240, k), area.bottom - px(222, k)));
-            app.move_pet(POINT { x, y });
+            app.move_pet(POINT { x, y })?;
             app.check();
             app.refresh(true)?;
             ShowWindow(home, SW_SHOW);
@@ -561,7 +675,7 @@ impl App {
     }
     fn dismiss(&mut self) {
         show(self.bubble, false);
-        self.visible = false;
+        self.placement = None;
         set_text(self.editor, "");
         if let Some(record) = self.clipboard.take()
             && !record.clear(self.home)
@@ -631,89 +745,108 @@ impl App {
         Ok(())
     }
     fn pet_scale(&self) -> f32 {
-        self.k * [0.84, 1., 1.20][self.prefs.size]
+        pet_scale(self.k, self.prefs.size)
     }
-    fn move_pet(&self, p: POINT) {
+    fn move_pet(&mut self, p: POINT) -> Result<()> {
         let s = self.pet_scale();
         let w = px(184, s);
         let h = px(179, s);
         pos(self.pet, clamp(p, w, h), w, h, self.prefs.pin);
-        if self.visible {
-            self.position_result()
+        if self.placement.is_some() {
+            self.position_result(false)?
         }
+        Ok(())
     }
     fn paint_pet(&self) -> Result<()> {
-        let mut c = Canvas::new(184, 179, self.pet_scale()).ok_or(FAILURE)?;
-        let recording = self.begin.is_some() && !self.processing;
-        c.image(&self.art[recording as usize], [4, 0, 176, 151]);
-        let (status, fill) = if self.processing {
-            ("正在识别…".to_string(), BLUE)
-        } else if let Some(t) = self.begin {
-            let secs = t.elapsed().as_secs();
-            (
-                format!(
-                    "{}  {:02}:{:02}",
-                    if self.demo { "演示中" } else { "录音中" },
-                    secs / 60,
-                    secs % 60
-                ),
-                if t.elapsed().subsec_millis() < 500 {
-                    0xe63f60
-                } else {
-                    0xf1596a
-                },
-            )
+        let state = if self.processing {
+            Pet::Processing
+        } else if self.begin.is_some() {
+            Pet::Recording
         } else if self.job.is_some() {
-            (
-                if self.demo {
-                    "准备演示…"
-                } else {
-                    "打开麦克风…"
-                }
-                .into(),
-                BLUE,
-            )
+            Pet::Opening
+        } else if self.placement.is_some() {
+            self.feedback.pet()
         } else {
-            ("点击说话".into(), 0x304d94)
+            Pet::Idle
         };
-        let w = if self.job.is_some() { 132 } else { 98 };
-        c.rect([(184 - w) / 2 - 2, 137, w + 4, 32], 16, WHITE);
-        c.rect([(184 - w) / 2, 139, w, 28], 14, fill);
-        c.label([0, 139, 184, 28], &status, 13, true, WHITE, true);
+        let elapsed = self.begin.unwrap_or(self.started).elapsed();
+        let c = state.paint(&self.art, self.pet_scale(), elapsed, self.demo);
         if !c.finish().ok_or(FAILURE)?.layered(self.pet) {
             return Err(FAILURE);
         }
         Ok(())
     }
-    fn position_result(&self) {
-        let r = window(self.pet);
-        let w = px(438, self.k);
-        let h = px(205, self.k);
-        let mut p = POINT {
-            x: (r.left + r.right - w) / 2,
-            y: r.top - h - 6,
-        };
-        if p.y
-            < work(POINT {
-                x: r.left,
-                y: r.top,
-            })
-            .top
-        {
-            p.y = r.bottom + 6
-        }
+    fn position_result(&mut self, refresh: bool) -> Result<()> {
+        let pet = window(self.pet);
         let area = work(POINT {
-            x: r.left,
-            y: r.top,
+            x: (pet.left + pet.right) / 2,
+            y: (pet.top + pet.bottom) / 2,
         });
-        p.x = p.x.clamp(area.left, (area.right - w).max(area.left));
-        p.y = p.y.clamp(area.top, (area.bottom - h).max(area.top));
-        pos(self.bubble, p, w, h, self.prefs.pin);
+        let k = self.k;
+        let previous = self.placement;
+        let width = Placement::width(area, k);
+        // Set the native wrapping width before asking EDIT how many rows it needs.
+        if previous.is_none_or(|p| p.layout.width != width) {
+            unsafe {
+                MoveWindow(
+                    self.editor,
+                    px(29, k),
+                    px(61, k),
+                    px(width - 58, k),
+                    px(48, k),
+                    0,
+                );
+            }
+        }
+        let count = || unsafe { SendMessageW(self.editor, EM_GETLINECOUNT, 0, 0) as i32 };
+        let lines = count();
+        let mut next = Placement::fit(pet, area, k, lines, self.line_height);
+        let overflow = lines * self.line_height > px(next.layout.editor_height, k);
+        let scrollbar = unsafe { GetWindowLongW(self.editor, GWL_STYLE) as u32 & WS_VSCROLL != 0 };
+        if overflow != scrollbar {
+            unsafe {
+                ShowScrollBar(self.editor, SB_VERT, overflow as _);
+            }
+            // Toggling the scrollbar changes the available line width.
+            next = Placement::fit(pet, area, k, count(), self.line_height);
+        }
+        let b = next.layout;
+        let resize = previous.is_none_or(|p| p.layout != b);
+        self.placement = Some(next);
+        if previous != Some(next) {
+            pos(
+                self.bubble,
+                POINT {
+                    x: next.x,
+                    y: next.y,
+                },
+                px(b.width, k),
+                px(b.height(), k),
+                self.prefs.pin,
+            );
+        }
+        if resize || previous.is_some_and(|p| p.tip != next.tip) {
+            next.shape(self.bubble, k)?;
+        }
+        if resize {
+            let [x, y, w, h] = b.editor().map(|n| px(n, k));
+            unsafe {
+                MoveWindow(self.editor, x, y, w, h, 1);
+                SendMessageW(self.editor, EM_SCROLLCARET, 0, 0);
+            }
+        }
+        if resize || refresh {
+            self.result_view(resize)?;
+        }
+        Ok(())
     }
     fn result_view(&self, reset: bool) -> Result<()> {
+        let Some(p) = self.placement else {
+            return Ok(());
+        };
         render(
             self.bubble,
-            Layout::bubble(self.k, self.hover, self.error, &self.info).ok_or(FAILURE)?,
+            Layout::bubble(self.k, self.hover, p.layout, self.feedback).ok_or(FAILURE)?,
             self.k,
             reset,
         )
@@ -723,27 +856,22 @@ impl App {
         self.begin = None;
         self.processing = false;
         self.timer();
-        self.paint_pet()?;
-        self.error = result.is_err();
+        self.feedback = match &result {
+            Err(_) if self.v.auth == Auth::Rejected => Feedback::Rejected,
+            Err(_) => Feedback::Error,
+            Ok(_) => Feedback::Ready,
+        };
         let msg = result.unwrap_or_else(|e| e);
-        self.info = if self.error && self.v.auth == Auth::Rejected {
-            "右键桌宠打开设置，检查 API Key"
-        } else if self.error {
-            "点击桌宠可重新录音"
-        } else {
-            "可编辑后复制"
-        }
-        .into();
-        if !self.error && self.prefs.auto && !self.demo {
+        if !self.feedback.error() && self.prefs.auto && !self.demo {
             if let Some(rec) = CopyRecord::write(self.home, &msg) {
-                self.info = "已自动复制 · 仍可编辑".into();
+                self.feedback = Feedback::Automatic;
                 self.clipboard = self.prefs.erase.then_some(rec)
             } else {
-                self.info = "自动复制失败，请手动复制".into()
+                self.feedback = Feedback::Failed;
             }
         }
         unsafe {
-            SendMessageW(self.editor, EM_SETREADONLY, self.error as _, 0);
+            SendMessageW(self.editor, EM_SETREADONLY, self.feedback.error() as _, 0);
         }
         set_text(
             self.editor,
@@ -751,11 +879,10 @@ impl App {
         );
         unsafe {
             SendMessageW(self.editor, EM_SETSEL, 0, 0);
-            SendMessageW(self.editor, EM_SCROLLCARET, 0, 0);
         }
-        self.visible = true;
-        self.position_result();
-        self.result_view(true)?;
+        self.hover = None;
+        self.position_result(true)?;
+        self.paint_pet()?;
         show(self.editor, true);
         show(self.bubble, true);
         Ok(())
@@ -772,6 +899,7 @@ impl App {
             self.processing = true
         } else {
             self.dismiss();
+            self.started = Instant::now();
             match Job::start(self.demo) {
                 Ok(job) => self.job = Some(job),
                 Err(_) => return self.finish(Err("录音任务启动失败，请重试。".into())),
@@ -835,11 +963,9 @@ impl App {
             match job.events.try_recv() {
                 Ok(Event::Ready) => {
                     self.begin = Some(Instant::now());
-                    self.paint_pet()?
                 }
                 Ok(Event::Processing) => {
                     self.processing = true;
-                    self.paint_pet()?
                 }
                 Ok(Event::Authenticated(ok)) => {
                     self.v.auth = if ok { Auth::Verified } else { Auth::Rejected }
@@ -851,7 +977,7 @@ impl App {
                 Err(TryRecvError::Empty) => break,
             }
         }
-        if self.begin.is_some() && !self.processing {
+        if self.job.is_some() {
             self.paint_pet()?
         }
         Ok(())
@@ -937,12 +1063,15 @@ impl App {
             });
         let prefs_result = self.v.draft.save();
         if prefs_result.is_ok() {
+            if self.prefs.size != self.v.draft.size {
+                self.art = pet_art(pet_scale(self.k, self.v.draft.size))?;
+            }
             self.prefs = self.v.draft;
             let r = window(self.pet);
             self.move_pet(POINT {
                 x: r.left,
                 y: r.top,
-            });
+            })?;
         }
         let key_ok = key_result.is_ok();
         let msg = match key_result {
@@ -1074,18 +1203,23 @@ impl App {
             Test => return self.test_key(),
             Dismiss => {
                 self.dismiss();
-                return Ok(());
+                return self.paint_pet();
             }
             Copy => {
-                self.info = if self.demo {
-                    "离线演示不会改写剪贴板"
-                } else if CopyRecord::write(self.home, &text(self.editor)).is_some() {
-                    self.clipboard = None;
-                    "已复制到剪贴板"
-                } else {
-                    "复制失败，请重试"
+                if self.placement.is_none() || self.feedback.error() {
+                    return Ok(());
                 }
-                .into();
+                let content = text(self.editor);
+                self.feedback = if content.is_empty() {
+                    Feedback::Empty
+                } else if self.demo {
+                    Feedback::Demo
+                } else if CopyRecord::write(self.home, &content).is_some() {
+                    self.clipboard = None;
+                    Feedback::Copied
+                } else {
+                    Feedback::Failed
+                };
                 return self.result_view(false);
             }
         }
@@ -1181,7 +1315,7 @@ impl App {
                                 x: d.origin.x + dx,
                                 y: d.origin.y + dy,
                             };
-                            self.move_pet(p)
+                            self.move_pet(p)?
                         }
                     }
                 }
@@ -1200,6 +1334,7 @@ impl App {
                 WM_KEYDOWN if m.lParam & (1 << 30) == 0 => match m.wParam as u16 {
                     VK_RETURN | VK_SPACE => self.clicked()?,
                     VK_APPS => self.menu()?,
+                    VK_ESCAPE if self.placement.is_some() => self.do_action(Dismiss)?,
                     VK_ESCAPE => self.launcher(false)?,
                     _ => return Ok(false),
                 },
@@ -1215,6 +1350,17 @@ impl App {
                 return Ok(true);
             }
             match m.message {
+                EDITOR_CHANGED
+                    if h == self.bubble && self.placement.is_some() && !self.feedback.error() =>
+                {
+                    let prior = self.feedback;
+                    self.feedback = if GetWindowTextLengthW(self.editor) == 0 {
+                        Feedback::Empty
+                    } else {
+                        Feedback::Edited
+                    };
+                    self.position_result(prior != self.feedback)?;
+                }
                 ENTRY_FOCUS if h == self.home && self.v.settings => {
                     self.v.focused = GetFocus() == self.entry;
                     self.refresh(false)?;
@@ -1237,7 +1383,7 @@ impl App {
                 }
                 QUIT => {
                     if h == self.bubble {
-                        self.dismiss()
+                        self.do_action(Dismiss)?
                     } else if h == self.home {
                         self.do_action(Close)?
                     } else {
@@ -1265,7 +1411,7 @@ impl App {
                     self.move_pet(POINT {
                         x: r.left,
                         y: r.top,
-                    });
+                    })?;
                     let r = window(self.home);
                     if IsIconic(self.home) == 0 {
                         let w = r.right - r.left;
@@ -1302,7 +1448,7 @@ impl App {
                         if IsWindowVisible(self.home) != 0 {
                             self.refresh(false)?
                         }
-                        if self.visible {
+                        if self.placement.is_some() {
                             self.result_view(false)?
                         }
                     }
@@ -1316,7 +1462,7 @@ impl App {
                     let key = m.wParam as u16;
                     if key == VK_ESCAPE {
                         if root == self.bubble {
-                            self.dismiss()
+                            self.do_action(Dismiss)?
                         } else if root == self.home && self.v.settings {
                             self.do_action(Back)?
                         }
@@ -1446,6 +1592,141 @@ pub fn run(demo: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn result_tracks_pet_at_screen_edges() {
+        for k in [0.5, 1., 1.25, 1.5, 2., 3.] {
+            let area = RECT {
+                left: -px(960, k),
+                top: -20,
+                right: 0,
+                bottom: px(600, k) - 20,
+            };
+            for size in [0.84, 1., 1.2] {
+                let (w, h) = (px(184, k * size), px(179, k * size));
+                for left in [area.left, area.right - w] {
+                    for top in [area.top, area.bottom - h] {
+                        let pet = RECT {
+                            left,
+                            top,
+                            right: left + w,
+                            bottom: top + h,
+                        };
+                        let p = Placement::fit(pet, area, k, 100, px(21, k));
+                        assert_eq!(p.layout.below, top == area.top);
+                        assert_eq!(p.tip + p.x, (pet.left + pet.right) / 2);
+                        assert!(p.x >= area.left && p.x + px(p.layout.width, k) <= area.right);
+                        assert!(p.y >= area.top && p.y + px(p.layout.height(), k) <= area.bottom);
+                        assert!(p.y + px(p.layout.height(), k) <= pet.top || p.y >= pet.bottom);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn result_grows_until_it_needs_scrolling() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 800,
+        };
+        let mut pet = RECT {
+            left: 100,
+            top: 600,
+            right: 284,
+            bottom: 779,
+        };
+        let height = |lines| {
+            Placement::fit(pet, area, 1., lines, 21)
+                .layout
+                .editor_height
+        };
+        assert_eq!(height(0), height(1));
+        assert!(height(1) < height(2) && height(2) < height(7));
+        assert_eq!(height(7), height(100));
+        pet.top = 300;
+        pet.bottom = 479;
+        let p = Placement::fit(
+            pet,
+            RECT {
+                bottom: 707,
+                ..area
+            },
+            1.,
+            10,
+            24,
+        );
+        assert_eq!(p.layout.width, 400);
+        assert!(p.y >= 0 && p.y + p.layout.height() < pet.top);
+        assert!(p.layout.editor_height < 7 * 24);
+    }
+    #[test]
+    fn result_controls_follow_content_and_feedback() {
+        for feedback in [
+            Feedback::Ready,
+            Feedback::Automatic,
+            Feedback::Copied,
+            Feedback::Edited,
+            Feedback::Failed,
+            Feedback::Demo,
+            Feedback::Empty,
+            Feedback::Error,
+            Feedback::Rejected,
+        ] {
+            for below in [false, true] {
+                for (width, editor_height) in [(300, 23), (438, 149)] {
+                    let b = Bubble {
+                        width,
+                        editor_height,
+                        below,
+                    };
+                    let [_, top, _, h] = b.editor();
+                    let ui = Layout::bubble(1., None, b, feedback).unwrap();
+                    let copy = ui.buttons.iter().find(|btn| btn.0 == Copy);
+                    assert_eq!(copy.is_none(), feedback.error());
+                    if let Some(Button(_, [_, y, _, _], name)) = copy {
+                        assert!(*y > top + h);
+                        assert_eq!(
+                            *name == "已复制",
+                            matches!(feedback, Feedback::Automatic | Feedback::Copied)
+                        );
+                    }
+                    for Button(id, [x, y, w, h], _) in ui.buttons {
+                        assert!(x >= 0 && x + w <= width && y >= 0 && y + h <= b.height());
+                        if id == Dismiss {
+                            assert!(y + h < top);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(Feedback::Rejected.pet(), Pet::CheckKey);
+        assert_eq!(Feedback::Error.pet(), Pet::Retry);
+        assert_eq!(Feedback::Failed.pet(), Pet::Complete);
+    }
+    #[test]
+    fn pet_frames_render_at_all_sizes() {
+        for k in [0.42, 0.84, 1., 1.2, 1.5, 2., 3.6] {
+            let art = pet_art(k).unwrap();
+            for state in [
+                Pet::Idle,
+                Pet::Opening,
+                Pet::Recording,
+                Pet::Processing,
+                Pet::Complete,
+                Pet::Retry,
+                Pet::CheckKey,
+            ] {
+                let frame = state
+                    .paint(&art, k, std::time::Duration::from_millis(12600), false)
+                    .finish()
+                    .unwrap();
+                if k == 1. || k == 1.5 {
+                    frame.export(&format!("target/pet-{state:?}-{k}.png"));
+                }
+            }
+        }
+    }
     #[test]
     fn key_entry_distinguishes_blank_from_invalid() {
         assert_eq!(entry_value(""), Ok(""));

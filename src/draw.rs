@@ -141,7 +141,6 @@ impl Surface {
         }
         for p in pix.data_mut().as_chunks_mut::<4>().0 {
             p.swap(0, 2);
-            p[3] = 255;
         }
         pix.save_png(path).unwrap()
     }
