@@ -12,6 +12,14 @@ pub const BLUE: u32 = 0x405ef0;
 pub const WHITE: u32 = 0xffffff;
 pub const TEAL: u32 = 0x087365;
 pub const WARN: u32 = 0xa04b14;
+pub fn mix(start: u32, end: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((start >> shift) & 255) as f32;
+        let b = ((end >> shift) & 255) as f32;
+        (a + (b - a) * t).round() as u32
+    };
+    channel(16) << 16 | channel(8) << 8 | channel(0)
+}
 pub type Box2 = [i32; 4];
 pub fn px(x: i32, k: f32) -> i32 {
     (x as f32 * k).round() as i32
@@ -145,6 +153,7 @@ struct Label {
     bold: bool,
     center: bool,
     c: u32,
+    gradient: Option<u32>,
 }
 pub struct Canvas {
     pub img: Pixmap,
@@ -263,10 +272,22 @@ impl Canvas {
             bold,
             center,
             c,
+            gradient: None,
         })
     }
     pub fn left(&mut self, [x, y, w]: [i32; 3], s: &str, size: i32, bold: bool, c: u32) {
         self.label([x, y - size / 2 - 5, w, size + 10], s, size, bold, c, false)
+    }
+    pub fn gradient_title(&mut self, b: Box2, text: &str, size: i32, start: u32, end: u32) {
+        self.labels.push(Label {
+            b,
+            s: text.into(),
+            size,
+            bold: true,
+            center: false,
+            c: start,
+            gradient: Some(end),
+        });
     }
     pub fn finish(self) -> Option<Surface> {
         let w = self.img.width() as i32;
@@ -332,7 +353,12 @@ impl Canvas {
                 DeleteObject(f);
                 GdiFlush();
                 let src = std::slice::from_raw_parts(mask.data, (sw * sh * 4) as usize);
-                let rgb = label.c.to_le_bytes();
+                let solid = label.c.to_le_bytes();
+                let gradient = label.gradient.map(|end| {
+                    (0..width)
+                        .map(|i| mix(label.c, end, i as f32 / width as f32).to_le_bytes())
+                        .collect::<Vec<_>>()
+                });
                 for row in 0..height.min(h - y) {
                     for col in 0..width.min(w - x) {
                         if x + col < 0 || y + row < 0 {
@@ -349,6 +375,7 @@ impl Canvas {
                             continue;
                         }
                         a /= (zoom * zoom) as u32;
+                        let rgb = gradient.as_ref().map_or(solid, |g| g[col as usize]);
                         let p = (((y + row) * w + x + col) * 4) as usize;
                         for j in 0..3 {
                             out[p + j] = ((out[p + j] as u32 * (255 - a) + rgb[j] as u32 * a + 127)

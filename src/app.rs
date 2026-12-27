@@ -6,7 +6,7 @@ use crate::{
     store::{self, CopyRecord, Key, Prefs},
     view::{
         Action::{self, *},
-        Auth, Button, Layout, View,
+        Auth, Button, ENTRY_RECT, Layout, View,
     },
 };
 use std::{
@@ -29,6 +29,8 @@ const WAKE: u32 = WM_APP + 3;
 const SCREEN: u32 = WM_APP + 4;
 const CANCEL: u32 = WM_APP + 5;
 const ENTRY_CHANGED: u32 = WM_APP + 6;
+const ENTRY_FOCUS: u32 = WM_APP + 7;
+const SWITCH_TIMER: usize = 2;
 const KEY_INPUT: i32 = 2;
 const FAILURE: &str = "无法创建窗口或加载界面资源，请关闭其他程序后重试。";
 type Result<T> = std::result::Result<T, &'static str>;
@@ -243,6 +245,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PostMessageW(h, ENTRY_CHANGED, 0, 0);
                 0
             }
+            WM_COMMAND
+                if w & 0xffff == KEY_INPUT as usize
+                    && matches!((w >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) =>
+            {
+                PostMessageW(h, ENTRY_FOCUS, 0, 0);
+                0
+            }
             WM_COMMAND if w >> 16 == 0 && w >= 10 => {
                 PostMessageW(h, COMMAND, w, 0);
                 0
@@ -397,6 +406,7 @@ struct App {
     font: HFONT,
     k: f32,
     backgrounds: [Pixmap; 2],
+    portrait: Pixmap,
     art: [Pixmap; 2],
     v: View,
     prefs: Prefs,
@@ -456,10 +466,10 @@ impl App {
                 h,
                 false,
             );
-            round(home, w, h, px(24, k));
+            round(home, w, h, px(22, k));
             round(bubble, px(438, k), px(205, k), px(20, k));
             let font = font(px(16, k), false);
-            let entry = edit(home, [62, 149, 460, 24], k, font, true)?;
+            let entry = edit(home, ENTRY_RECT, k, font, true)?;
             let editor = edit(bubble, [25, 58, 386, 76], k, font, false)?;
             let prefs = if demo {
                 Prefs::default()
@@ -486,6 +496,7 @@ impl App {
                     image(include_bytes!("../assets/idle.png"))?,
                     image(include_bytes!("../assets/speaking.png"))?,
                 ],
+                portrait: image(include_bytes!("../assets/portrait.png"))?,
                 v,
                 prefs,
                 demo,
@@ -537,6 +548,7 @@ impl App {
     fn refresh(&self, reset: bool) -> Result<()> {
         let ui = Layout::launcher(
             &self.backgrounds[self.v.settings as usize],
+            &self.portrait,
             self.k,
             &self.v,
             self.hover,
@@ -559,6 +571,7 @@ impl App {
         }
     }
     fn cancel(&mut self) {
+        self.stop_slide();
         self.stop_probe();
         if self.job.take().is_some() {
             self.v.notice = "已取消本次任务，后续结果将被丢弃。".into()
@@ -572,6 +585,7 @@ impl App {
         self.cancel();
         self.drag = None;
         self.v.settings = settings;
+        self.v.focused = false;
         self.v.draft = self.prefs;
         self.v.clear = false;
         self.v.editing = false;
@@ -599,6 +613,7 @@ impl App {
         Ok(())
     }
     fn wake(&mut self) -> Result<()> {
+        self.stop_slide();
         self.stop_probe();
         if !self.v.key.ready() {
             return self.launcher(true);
@@ -989,6 +1004,13 @@ impl App {
         };
         self.refresh(true)
     }
+    fn stop_slide(&mut self) {
+        if self.v.slide.take().is_some() {
+            unsafe {
+                KillTimer(self.home, SWITCH_TIMER);
+            }
+        }
+    }
     fn do_action(&mut self, id: Action) -> Result<()> {
         match id {
             Start => {
@@ -1068,7 +1090,13 @@ impl App {
             }
         }
         self.v.notice.clear();
-        self.refresh(true)
+        if matches!(id, Pin | Auto | Erase) {
+            // The visual transition must never reschedule the audio or connection poll.
+            if unsafe { SetTimer(self.home, SWITCH_TIMER, 16, None) } != 0 {
+                self.v.slide = Some((id, Instant::now()));
+            }
+        }
+        self.refresh(false)
     }
     fn menu(&mut self) -> Result<()> {
         unsafe {
@@ -1187,6 +1215,10 @@ impl App {
                 return Ok(true);
             }
             match m.message {
+                ENTRY_FOCUS if h == self.home && self.v.settings => {
+                    self.v.focused = GetFocus() == self.entry;
+                    self.refresh(false)?;
+                }
                 ENTRY_CHANGED if h == self.home && self.v.settings => {
                     // Ignore the reset sent by SetWindowText after a successful save.
                     let editing = GetWindowTextLengthW(self.entry) > 0;
@@ -1254,7 +1286,15 @@ impl App {
                         )
                     }
                 }
-                WM_TIMER if h == self.home => self.tick()?,
+                WM_TIMER if h == self.home && m.wParam == SWITCH_TIMER => {
+                    if self.v.slide.is_some() {
+                        if !self.v.sliding() {
+                            self.stop_slide()
+                        }
+                        self.refresh(false)?;
+                    }
+                }
+                WM_TIMER if h == self.home && m.wParam == 1 => self.tick()?,
                 WM_MOUSEMOVE => {
                     let next = action(GetParent(h), GetDlgCtrlID(h) as usize);
                     if next != self.hover {
@@ -1434,11 +1474,71 @@ mod tests {
                 key: Key::Missing,
                 ..Default::default()
             };
-            let layout = Layout::launcher(&bg(bytes, 1.).unwrap(), 1., &v, None);
+            let portrait = image(include_bytes!("../assets/portrait.png")).unwrap();
+            let layout = Layout::launcher(&bg(bytes, 1.).unwrap(), &portrait, 1., &v, None);
             for (i, b) in layout.buttons.iter().enumerate() {
                 assert!(!layout.buttons[..i].iter().any(|x| x.0 == b.0));
             }
             layout.paint.finish().unwrap().export(file);
+        }
+    }
+    #[test]
+    fn launcher_controls_fit_at_supported_scales() {
+        fn separated([x, y, w, h]: Box2, [a, b, c, d]: Box2) -> bool {
+            x + w <= a || a + c <= x || y + h <= b || b + d <= y
+        }
+        let portrait = image(include_bytes!("../assets/portrait.png")).unwrap();
+        for settings in [false, true] {
+            let background = if settings {
+                include_bytes!("../assets/settings.png").as_slice()
+            } else {
+                include_bytes!("../assets/home.png").as_slice()
+            };
+            let state = View {
+                settings,
+                key: Key::Env,
+                focused: settings,
+                running: !settings,
+                notice: "已沿用当前 Key。偏好已保存。".into(),
+                good: true,
+                ..Default::default()
+            };
+            for k in [0.5, 1., 1.25, 1.5, 2., 3.] {
+                let layout = Layout::launcher(
+                    &bg(background, k).unwrap(),
+                    &portrait,
+                    k,
+                    &state,
+                    Some(Save),
+                );
+                let scale = |rect: Box2| rect.map(|p| px(p, k));
+                let mut rects = vec![];
+                if settings {
+                    rects.push(scale(ENTRY_RECT))
+                }
+                for Button(id, b, _) in layout.buttons {
+                    let rect = scale(b);
+                    let [x, y, w, h] = rect;
+                    assert!(
+                        x >= 0
+                            && y >= 0
+                            && w > 0
+                            && h > 0
+                            && x + w <= px(760, k)
+                            && y + h <= px(528, k),
+                        "{id:?} at {k}"
+                    );
+                    assert!(
+                        rects.iter().all(|r| separated(*r, rect)),
+                        "overlap at {id:?}, {k}"
+                    );
+                    rects.push(rect);
+                }
+                let frame = layout.paint.finish().unwrap();
+                if settings && k == 1.25 {
+                    frame.export("target/settings-125.png")
+                }
+            }
         }
     }
 }

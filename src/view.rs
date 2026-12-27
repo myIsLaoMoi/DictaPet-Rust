@@ -33,277 +33,426 @@ pub struct Layout {
     pub buttons: Vec<Button>,
     pub hover: Option<Action>,
 }
+pub const ENTRY_RECT: Box2 = [64, 139, 418, 23];
+const ACCENT: u32 = 0x465ffa;
+const INK: u32 = 0x152c58;
+const SECONDARY: u32 = 0x506689;
+const SWITCH_MS: f32 = 155.;
+enum Icon {
+    Options,
+    Return,
+    Minimize,
+    Close,
+    Eye { revealed: bool },
+}
+
+fn sliders(c: &mut Canvas, x: i32, y: i32, ink: u32) {
+    for (dy, dx) in [(-4, -3), (4, 3)] {
+        c.line(&[(x - 7, y + dy), (x + 7, y + dy)], ink, 1.6);
+        c.rect([x + dx - 3, y + dy - 3, 6, 6], 3, ink);
+        c.rect([x + dx - 1, y + dy - 1, 2, 2], 1, WHITE);
+    }
+}
+fn arrow(c: &mut Canvas, x: i32, y: i32, direction: i32, ink: u32) {
+    let tip = x + 7 * direction;
+    c.line(&[(x - 7 * direction, y), (tip, y)], ink, 1.9);
+    c.line(
+        &[(x + direction, y - 6), (tip, y), (x + direction, y + 6)],
+        ink,
+        1.9,
+    );
+}
+fn checkmark(c: &mut Canvas, x: i32, y: i32, ink: u32) {
+    c.line(&[(x - 6, y), (x - 2, y + 4), (x + 7, y - 5)], ink, 2.);
+}
 impl Layout {
-    fn button(&mut self, id: Action, b: Box2, name: &'static str, primary: bool) {
+    fn button(&mut self, id: Action, b: Box2, name: &'static str) {
         let hot = self.hover == Some(id);
         self.buttons.push(Button(id, b, name));
         let c = &mut self.paint;
         let [x, y, w, h] = b;
-        let r = if h > 42 { 14 } else { 11 };
-        if primary {
-            c.rect([x + 1, y + 3, w - 2, h], r, 0xc3d2fa);
-            if hot {
-                c.shade(b, r, 0x3257df, 0x4538de)
-            } else {
-                c.shade(b, r, 0x3976fb, 0x5449ed)
+        let cy = y + h / 2;
+        let r = if h >= 48 || id == Save { 14 } else { 11 };
+        let primary = matches!(id, Start | Save | Copy);
+        let ink = if primary {
+            if id == Copy {
+                c.rect([x + 1, y + 3, w - 2, h], r, 0xc3d2fa);
             }
+            let (a, z) = match (id, hot) {
+                (Copy, false) => (0x3976fb, 0x5449ed),
+                (_, true) => (0x285de9, 0x5335ed),
+                _ => (0x357afb, 0x6a50f6),
+            };
+            c.shade(b, r, a, z);
+            WHITE
+        } else if id == Back {
+            if hot {
+                c.rect(b, r, 0xf7faff)
+            }
+            if hot { ACCENT } else { 0x40577f }
         } else {
-            c.rect(b, r, 0xc6d6f5);
-            c.rect(
-                [x + 1, y + 1, w - 2, h - 2],
-                r - 1,
-                if hot { 0xe8efff } else { 0xfcfdff },
-            );
-        }
-        let color = if primary { WHITE } else { 0x324a79 };
-        let arrow = id == Start;
-        c.label(
-            [x - if arrow { 12 } else { 0 }, y, w, h],
-            name,
-            if h > 42 { 16 } else { 14 },
-            true,
-            color,
-            true,
-        );
-        if arrow {
-            let x = x + w - 33;
-            let y = y + h / 2;
-            c.line(&[(x - 7, y), (x + 6, y)], WHITE, 2.);
-            c.line(&[(x, y - 6), (x + 6, y), (x, y + 6)], WHITE, 2.)
-        }
+            let (border, fill, ink) = match (id, hot) {
+                (Clear, true) => (0xefbcce, 0xfff5f8, 0xb82748),
+                (Test, true) => (0xb1c6fa, 0xe2eaff, 0x304adb),
+                (Test, false) => (0xdbe5ff, 0xeef3ff, 0x3955e7),
+                (_, true) => (0x98b4fa, WHITE, ACCENT),
+                _ => (0xcbdaf6, 0xfdfdff, 0x344d81),
+            };
+            c.rect(b, r, border);
+            c.rect([x + 1, y + 1, w - 2, h - 2], r - 1, fill);
+            ink
+        };
+        let offset = match id {
+            Start => {
+                arrow(c, x + w - if hot { 29 } else { 32 }, cy, 1, ink);
+                -14
+            }
+            Options => {
+                sliders(c, x + 27, cy, ink);
+                14
+            }
+            Back => {
+                arrow(c, x + 17, cy, -1, ink);
+                14
+            }
+            Save => {
+                checkmark(c, x + 34, cy, ink);
+                14
+            }
+            _ => 0,
+        };
+        let size = match id {
+            Start => 16,
+            Options | Hide | Save => 15,
+            _ => 14,
+        };
+        c.label([x + offset, y, w, h], name, size, true, ink, true);
     }
-    fn icon(&mut self, id: Action, b: Box2, name: &'static str) {
+    fn icon(&mut self, id: Action, b: Box2, glyph: Icon) {
+        let name = match glyph {
+            Icon::Options => "打开设置",
+            Icon::Return => "返回首页",
+            Icon::Minimize => "最小化",
+            Icon::Close if id == Dismiss => "关闭气泡",
+            Icon::Close => "关闭",
+            Icon::Eye { revealed: true } => "隐藏密钥",
+            Icon::Eye { revealed: false } => "显示密钥",
+        };
         self.buttons.push(Button(id, b, name));
         let [x, y, w, h] = b;
-        let a = x + w / 2;
-        let d = y + h / 2;
+        let (a, d) = (x + w / 2, y + h / 2);
         let c = &mut self.paint;
         let hot = self.hover == Some(id);
         let cross = matches!(id, Close | Dismiss);
         if hot {
             c.rect(b, 10, if cross { 0xffe0e6 } else { WHITE })
         }
-        let col = if hot && cross { 0xc0324c } else { 0x364c74 };
-        if cross {
-            c.line(&[(a - 5, d - 5), (a + 5, d + 5)], col, 1.8);
-            c.line(&[(a + 5, d - 5), (a - 5, d + 5)], col, 1.8)
-        } else if id == Minimize {
-            c.line(&[(a - 6, d), (a + 6, d)], col, 1.8)
-        } else {
-            for (yy, xx) in [(-5, -3), (4, 3)] {
-                c.line(&[(a - 8, d + yy), (a + 8, d + yy)], col, 1.8);
-                c.rect([a + xx - 3, d + yy - 3, 6, 6], 3, col);
-                c.rect([a + xx - 1, d + yy - 1, 2, 2], 1, WHITE)
+        let ink = match (hot, cross) {
+            (true, true) => 0xc0324c,
+            (true, false) => ACCENT,
+            _ => 0x334c78,
+        };
+        match glyph {
+            Icon::Close => {
+                c.line(&[(a - 5, d - 5), (a + 5, d + 5)], ink, 1.7);
+                c.line(&[(a + 5, d - 5), (a - 5, d + 5)], ink, 1.7)
             }
+            Icon::Minimize => c.line(&[(a - 6, d), (a + 6, d)], ink, 1.7),
+            Icon::Return => arrow(c, a, d, -1, ink),
+            Icon::Eye { revealed } => {
+                c.line(
+                    &[
+                        (a - 8, d),
+                        (a - 5, d - 3),
+                        (a - 2, d - 5),
+                        (a + 2, d - 5),
+                        (a + 5, d - 3),
+                        (a + 8, d),
+                        (a + 5, d + 3),
+                        (a + 2, d + 5),
+                        (a - 2, d + 5),
+                        (a - 5, d + 3),
+                        (a - 8, d),
+                    ],
+                    ink,
+                    1.45,
+                );
+                c.rect([a - 2, d - 2, 4, 4], 2, ink);
+                if revealed {
+                    c.line(&[(a - 7, d - 7), (a + 7, d + 7)], ink, 1.7)
+                }
+            }
+            Icon::Options => sliders(c, a, d, ink),
         }
     }
-    fn toggle(&mut self, id: Action, y: i32, title: &'static str, hint: &str, on: bool) {
-        self.buttons.push(Button(id, [48, y - 22, 662, 44], title));
+    fn toggle(&mut self, id: Action, y: i32, title: &'static str, hint: &str, value: f32) {
+        self.buttons.push(Button(id, [49, y - 24, 662, 48], title));
         let c = &mut self.paint;
-        c.left([51, y, 207], title, 15, true, NAVY);
-        c.left([268, y, 380], hint, 13, false, MUTED);
-        c.rect(
-            [658, y - 12, 46, 24],
-            12,
-            match (on, self.hover == Some(id)) {
-                (true, true) => 0x2e44d6,
-                (true, false) => BLUE,
-                (false, true) => 0x95abd7,
-                _ => 0xc2cee2,
-            },
+        let hot = self.hover == Some(id);
+        c.left(
+            [82, y, 180],
+            title,
+            15,
+            true,
+            if hot { ACCENT } else { INK },
         );
-        c.rect([if on { 683 } else { 661 }, y - 9, 18, 18], 9, WHITE);
+        c.left([272, y, 382], hint, 13, false, SECONDARY);
+        let (off, on) = if hot {
+            (0xa9badb, 0x344ae1)
+        } else {
+            (0xc4d0e6, ACCENT)
+        };
+        c.shade(
+            [667, y - 12, 44, 24],
+            12,
+            mix(off, 0x487ffc, value),
+            mix(off, on, value),
+        );
+        let x = 670 + (20. * value).round() as i32;
+        c.rect([x, y - 9, 18, 18], 9, WHITE);
     }
-    pub fn launcher(bg: &Pixmap, k: f32, v: &View, hover: Option<Action>) -> Self {
+    pub fn launcher(
+        bg: &Pixmap,
+        portrait: &Pixmap,
+        k: f32,
+        v: &View,
+        hover: Option<Action>,
+    ) -> Self {
         let mut ui = Self {
             paint: Canvas::from(bg, k),
             buttons: vec![],
             hover,
         };
         let c = &mut ui.paint;
-        c.left([72, 35, 132], "VoicePet", 21, true, NAVY);
-        let (badge, ink, bg) = if v.settings && (v.editing || v.clear) && v.key != Key::Demo {
-            ("待保存", BLUE, 0xf1f5ff)
-        } else if v.auth == Auth::Rejected {
-            ("认证失败", WARN, 0xffeddc)
-        } else if v.running {
-            ("运行中", TEAL, 0xd9f7ef)
-        } else {
-            match v.key {
-                Key::Demo => ("离线演示", BLUE, 0xf1f5ff),
-                Key::Stored | Key::Env if v.auth == Auth::Verified => ("已验证", TEAL, 0xd9f7ef),
-                Key::Stored | Key::Env => ("已配置", BLUE, 0xf1f5ff),
-                Key::Missing => ("待配置", WARN, 0xfff3df),
-                Key::Failed => ("读取失败", WARN, 0xffeddc),
-                Key::Pending => ("检查中", MUTED, 0xf3f6ff),
-            }
+        c.left([72, 34, 105], "VoicePet", 21, true, INK);
+        let (badge, ink, fill) = v.badge();
+        let w = if badge.chars().count() == 3 { 82 } else { 95 };
+        let x = 603 - w;
+        let dot = match ink {
+            WARN => 0xf39a32,
+            TEAL => 0x1bb793,
+            _ => ink,
         };
-        c.rect([514, 22, 95, 28], 14, bg);
-        c.rect([527, 33, 6, 6], 3, ink);
-        c.label([534, 22, 70, 28], badge, 13, true, ink, true);
-        c.line(&[(658, 27), (658, 45)], 0xaec5ed, 1.);
+        c.rect([x, 21, w, 28], 14, fill);
+        c.rect([x + 13, 32, 6, 6], 3, dot);
+        c.label([x + 20, 21, w - 28, 28], badge, 13, true, ink, true);
+        c.line(&[(659, 27), (659, 43)], 0xb8c8ea, 1.);
         if v.settings {
-            c.left([187, 36, 100], "/   设置", 16, true, MUTED);
-            c.left([51, 110, 192], "DeepSeek API Key", 18, true, NAVY);
-            let (label, ink) = v.key_label();
-            c.left([246, 111, 346], &label, 13, false, ink);
-            c.left(
-                [51, 202, 650],
-                if v.clear {
-                    "保存后将清除本机 Key，环境变量不受影响。"
-                } else {
-                    "输入新 Key 后点击「保存设置」替换原密钥。留空沿用当前配置。"
-                },
+            ui.preferences(v, portrait)
+        } else {
+            ui.home(v)
+        }
+        ui.icon(
+            Settings,
+            [617, 18, 34, 34],
+            if v.settings {
+                Icon::Return
+            } else {
+                Icon::Options
+            },
+        );
+        ui.icon(Minimize, [668, 18, 34, 34], Icon::Minimize);
+        ui.icon(Close, [706, 18, 34, 34], Icon::Close);
+        ui
+    }
+    fn home(&mut self, v: &View) {
+        let c = &mut self.paint;
+        c.left([48, 120, 308], "你好，我是你的", 34, true, INK);
+        c.gradient_title([46, 142, 268, 64], "语音小助手", 52, 0x2c78fb, 0x7554f6);
+        c.left(
+            [48, 238, 340],
+            "点一下说话，再点一下转成文字。",
+            16,
+            false,
+            0x455d85,
+        );
+        for (x, title, hint) in [
+            (112, "点击录音", "再点一次结束"),
+            (342, "语音转写", "由 DeepSeek 识别"),
+            (600, "编辑与复制", "在气泡中修改文字"),
+        ] {
+            c.left([x, 405, 128], title, 16, true, INK);
+            c.left([x, 429, 128], hint, 13, false, SECONDARY);
+        }
+        if v.notice.is_empty() {
+            c.line(
+                &[
+                    (146, 488),
+                    (153, 491),
+                    (153, 496),
+                    (151, 501),
+                    (146, 505),
+                    (141, 501),
+                    (139, 496),
+                    (139, 491),
+                    (146, 488),
+                ],
+                SECONDARY,
+                1.5,
+            );
+            c.line(&[(143, 496), (145, 498), (149, 494)], SECONDARY, 1.6);
+            c.label(
+                [160, 478, 466, 36],
+                "录音仅在内存中处理，停止后发送至 DeepSeek 识别。本应用不保存历史记录。",
                 13,
                 false,
-                if v.clear { WARN } else { MUTED },
+                SECONDARY,
+                true,
             );
-            c.left([51, 270, 182], "桌宠大小", 15, true, NAVY);
-            c.rect([464, 251, 240, 38], 12, 0xeff3fc);
-            for (i, (id, name)) in [(Small, "小巧"), (Medium, "标准"), (Large, "较大")]
-                .into_iter()
-                .enumerate()
-            {
-                let b = [468 + i as i32 * 78, 254, 76, 32];
-                ui.buttons.push(Button(id, b, name));
-                let selected = v.draft.size == i;
-                if selected || hover == Some(id) {
-                    c.rect(b, 9, if selected { BLUE } else { WHITE })
-                }
-                c.label(
-                    b,
-                    name,
-                    14,
-                    true,
-                    if selected { WHITE } else { MUTED },
-                    true,
-                )
-            }
-            ui.toggle(
-                Pin,
-                321,
-                "始终置顶",
-                "让桌宠显示在其他窗口上方",
-                v.draft.pin,
-            );
-            ui.toggle(
-                Auto,
-                369,
-                "识别后自动复制",
-                "系统剪贴板可能保留或同步识别内容",
-                v.draft.auto,
-            );
-            ui.toggle(
-                Erase,
-                418,
-                "关闭时清理自动复制",
-                "只清理本应用自动复制且未被改动的文字",
-                v.draft.erase,
-            );
-            ui.button(Back, [28, 463, 108, 42], "返回首页", false);
-            ui.button(Save, [590, 463, 142, 42], "保存设置", true);
-            ui.button(
-                Test,
-                [602, 94, 103, 33],
-                if v.testing {
-                    "测试中…"
-                } else {
-                    "测试连接"
-                },
-                false,
-            );
-            ui.button(
-                Reveal,
-                [545, 139, 70, 42],
-                if v.reveal { "隐藏" } else { "显示" },
-                false,
-            );
-            ui.button(
-                Clear,
-                [625, 139, 80, 42],
-                if v.clear { "撤销" } else { "清除" },
-                false,
-            );
-            let ink = if v.testing {
-                BLUE
-            } else if v.good {
-                TEAL
-            } else {
-                WARN
-            };
-            if let Some((key, prefs)) = v.notice.split_once('\n') {
-                ui.paint
-                    .label([145, 461, 438, 23], key, 14, false, ink, true);
-                ui.paint
-                    .label([145, 484, 438, 23], prefs, 13, false, ink, true);
-            } else {
-                ui.paint
-                    .label([145, 460, 438, 48], &v.notice, 14, false, ink, true);
-            }
         } else {
-            c.left([47, 122, 339], "你好，我是你的", 40, true, NAVY);
-            c.left([46, 179, 322], "语音小助手", 47, true, 0x3959ef);
-            c.left(
-                [49, 235, 361],
-                "点一下说话，再点一下，语音就变成文字。",
-                16,
-                false,
-                MUTED,
-            );
-            for (x, h, s) in [
-                (104, "单击录音", "再次点击结束录音"),
-                (338, "语音识别", "由 DeepSeek 转写"),
-                (572, "编辑与复制", "在气泡中修改文字"),
-            ] {
-                c.left([x, 401, 162], h, 16, true, NAVY);
-                c.left([x, 426, 162], s, 13, false, MUTED);
-            }
-            let info = if !v.notice.is_empty() {
-                &v.notice
-            } else {
-                "录音仅在内存中处理，停止后发送至 DeepSeek 识别。本应用不保存历史记录。"
-            };
             c.label(
                 [16, 478, 728, 36],
-                info,
+                &v.notice,
                 13,
                 false,
-                if v.notice.is_empty() { MUTED } else { WARN },
+                if v.key == Key::Demo { SECONDARY } else { WARN },
                 true,
             );
-            ui.button(
-                Start,
-                [49, 276, 181, 50],
-                if v.auth == Auth::Rejected {
-                    "更新 API Key"
-                } else if v.running {
-                    "回到桌宠"
-                } else {
-                    match v.key {
-                        Key::Pending => "检查中",
-                        Key::Missing => "设置 API Key",
-                        Key::Failed => "重新检查",
-                        _ => "唤醒桌宠",
-                    }
-                },
-                true,
-            );
-            if v.running {
-                ui.button(Hide, [244, 276, 112, 50], "收起桌宠", false)
-            } else {
-                ui.button(Options, [244, 276, 105, 50], "偏好设置", false)
-            }
         }
-        if v.settings {
-            ui.paint.line(&[(640, 30), (633, 36), (640, 42)], NAVY, 1.8);
-            ui.buttons
-                .push(Button(Settings, [617, 18, 36, 36], "返回首页"))
+        let primary = if v.auth == Auth::Rejected {
+            "更新 API Key"
+        } else if v.running {
+            "回到桌宠"
         } else {
-            ui.icon(Action::Settings, [617, 18, 36, 36], "打开设置")
+            match v.key {
+                Key::Pending => "检查中",
+                Key::Missing => "设置 API Key",
+                Key::Failed => "重新检查",
+                _ => "唤醒桌宠",
+            }
+        };
+        self.button(Start, [48, 279, 173, 48], primary);
+        let (id, name) = if v.running {
+            (Hide, "收起桌宠")
+        } else {
+            (Options, "偏好设置")
+        };
+        self.button(id, [235, 279, 126, 48], name);
+    }
+    fn preferences(&mut self, v: &View, portrait: &Pixmap) {
+        let c = &mut self.paint;
+        c.left([177, 34, 120], "/   偏好设置", 16, true, SECONDARY);
+        c.left([81, 103, 164], "DeepSeek API Key", 17, true, INK);
+        c.line(&[(245, 96), (245, 111)], 0xd8e1f4, 1.);
+        let (label, ink) = v.key_label();
+        c.left([258, 104, 449], &label, 13, false, ink);
+        if v.focused && !v.clear {
+            c.rect([47, 125, 486, 48], 14, 0xe6ebff);
         }
-        ui.icon(Minimize, [667, 18, 35, 36], "最小化");
-        ui.icon(Close, [705, 18, 35, 36], "关闭");
-        ui
+        let edge = if v.clear {
+            0xf0bfaa
+        } else if v.focused {
+            ACCENT
+        } else {
+            0xcfdbf3
+        };
+        c.rect([50, 128, 480, 42], 11, edge);
+        c.rect([51, 129, 478, 40], 10, 0xf8faff);
+        c.left(
+            [50, 188, 660],
+            if v.clear {
+                "保存后将清除本机 Key，环境变量不受影响。"
+            } else {
+                "保存后替换原密钥，留空则沿用当前配置。"
+            },
+            13,
+            false,
+            if v.clear { WARN } else { SECONDARY },
+        );
+        c.left([82, 268, 180], "桌宠大小", 15, true, INK);
+        c.rect([411, 248, 300, 41], 13, 0xeff3fc);
+        for (i, (id, name, w, h)) in [
+            (Small, "小巧", 21, 18),
+            (Medium, "标准", 26, 23),
+            (Large, "较大", 33, 28),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 414 + i as i32 * 99;
+            let b = [x, 251, 96, 35];
+            self.buttons.push(Button(id, b, name));
+            let selected = v.draft.size == i;
+            if selected {
+                c.rect(b, 10, 0x879afa);
+                c.rect([x + 1, 252, 94, 33], 9, WHITE)
+            } else if self.hover == Some(id) {
+                c.rect(b, 10, 0xfafcff)
+            }
+            let left = x + (96 - w - 34) / 2;
+            c.image(portrait, [left, 251 + (35 - h) / 2, w, h]);
+            c.label(
+                [left + w + 5, 251, 32, 35],
+                name,
+                14,
+                true,
+                if selected { ACCENT } else { SECONDARY },
+                true,
+            );
+        }
+        self.toggle(
+            Pin,
+            326,
+            "始终置顶",
+            "让桌宠显示在其他窗口上方",
+            v.level(Pin, v.draft.pin),
+        );
+        self.toggle(
+            Auto,
+            377,
+            "识别后自动复制",
+            "系统剪贴板可能保留或同步识别内容",
+            v.level(Auto, v.draft.auto),
+        );
+        self.toggle(
+            Erase,
+            428,
+            "关闭时清理自动复制",
+            "只清理本应用自动复制且未改动的文字",
+            v.level(Erase, v.draft.erase),
+        );
+        self.icon(Reveal, [488, 132, 34, 34], Icon::Eye { revealed: v.reveal });
+        self.button(
+            Test,
+            [540, 128, 94, 42],
+            if v.testing {
+                "测试中…"
+            } else {
+                "测试连接"
+            },
+        );
+        self.button(
+            Clear,
+            [644, 128, 66, 42],
+            if v.clear { "撤销" } else { "清除" },
+        );
+        self.button(Back, [26, 474, 100, 42], "返回首页");
+        self.button(Save, [594, 474, 140, 42], "保存设置");
+        let notice_ink = if v.testing {
+            ACCENT
+        } else if v.good {
+            TEAL
+        } else if v.key == Key::Demo {
+            SECONDARY
+        } else {
+            WARN
+        };
+        if let Some((key, prefs)) = v.notice.split_once('\n') {
+            self.paint
+                .label([132, 470, 456, 23], key, 14, false, notice_ink, true);
+            self.paint
+                .label([132, 493, 456, 23], prefs, 13, false, notice_ink, true);
+        } else if !v.notice.is_empty() {
+            let success;
+            let message = if v.good {
+                success = format!("✓  {}", v.notice);
+                &success
+            } else {
+                &v.notice
+            };
+            self.paint
+                .label([132, 471, 456, 48], message, 14, false, notice_ink, true);
+        }
     }
     pub fn bubble(k: f32, hover: Option<Action>, error: bool, info: &str) -> Option<Self> {
         let mut ui = Self {
@@ -328,9 +477,9 @@ impl Layout {
         );
         c.rect([15, 48, 408, 96], 12, WHITE);
         c.left([22, 173, 286], info, 13, false, MUTED);
-        ui.icon(Dismiss, [389, 8, 34, 34], "关闭气泡");
+        ui.icon(Dismiss, [389, 8, 34, 34], Icon::Close);
         if !error {
-            ui.button(Copy, [319, 155, 101, 35], "复制", true)
+            ui.button(Copy, [319, 155, 101, 35], "复制")
         }
         Some(ui)
     }
@@ -344,6 +493,8 @@ pub enum Auth {
 }
 #[derive(Default)]
 pub struct View {
+    pub focused: bool,
+    pub slide: Option<(Action, std::time::Instant)>,
     pub settings: bool,
     pub key: Key,
     pub auth: Auth,
@@ -358,7 +509,42 @@ pub struct View {
     pub good: bool,
 }
 impl View {
+    pub fn sliding(&self) -> bool {
+        self.slide
+            .is_some_and(|(_, start)| start.elapsed().as_secs_f32() * 1000. < SWITCH_MS)
+    }
+    fn level(&self, id: Action, on: bool) -> f32 {
+        let progress = match self.slide {
+            Some((button, start)) if button == id => {
+                let t = (start.elapsed().as_secs_f32() * 1000. / SWITCH_MS).min(1.);
+                t * t * (3. - 2. * t)
+            }
+            _ => 1.,
+        };
+        if on { progress } else { 1. - progress }
+    }
+    fn badge(&self) -> (&'static str, u32, u32) {
+        if self.settings && (self.editing || self.clear) && self.key != Key::Demo {
+            ("待保存", BLUE, 0xf1f5ff)
+        } else if self.auth == Auth::Rejected {
+            ("认证失败", WARN, 0xffeddc)
+        } else if self.running {
+            ("运行中", TEAL, 0xd9f7ef)
+        } else {
+            match self.key {
+                Key::Demo => ("离线演示", BLUE, 0xf1f5ff),
+                Key::Stored | Key::Env if self.auth == Auth::Verified => ("已验证", TEAL, 0xd9f7ef),
+                Key::Stored | Key::Env => ("已配置", BLUE, 0xf1f5ff),
+                Key::Missing => ("待配置", WARN, 0xfff5e5),
+                Key::Failed => ("读取失败", WARN, 0xffeddc),
+                Key::Pending => ("检查中", MUTED, 0xf3f6ff),
+            }
+        }
+    }
     fn key_label(&self) -> (String, u32) {
+        if self.key == Key::Missing && !self.editing && !self.clear && !self.testing {
+            return ("尚未配置".into(), SECONDARY);
+        }
         if self.key == Key::Demo {
             return (self.key.label().into(), MUTED);
         }
@@ -381,6 +567,43 @@ impl View {
             Auth::Rejected => ("认证失败", WARN),
         };
         (format!("{source} · {state}"), ink)
+    }
+}
+#[test]
+fn switch_motion_finishes_at_the_saved_side() {
+    let v = View {
+        slide: Some((
+            Pin,
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        )),
+        ..Default::default()
+    };
+    assert!(!v.sliding());
+    for id in [Pin, Auto, Erase] {
+        assert_eq!(v.level(id, true), 1.);
+        assert_eq!(v.level(id, false), 0.);
+    }
+}
+#[test]
+fn launcher_states_keep_their_actions() {
+    let portrait = Pixmap::new(1, 1).unwrap();
+    let bg = Pixmap::new(760, 528).unwrap();
+    for (key, auth, running, title, secondary) in [
+        (Key::Missing, Auth::Unknown, false, "设置 API Key", Options),
+        (Key::Stored, Auth::Unknown, false, "唤醒桌宠", Options),
+        (Key::Env, Auth::Rejected, false, "更新 API Key", Options),
+        (Key::Failed, Auth::Unknown, false, "重新检查", Options),
+        (Key::Stored, Auth::Verified, true, "回到桌宠", Hide),
+    ] {
+        let v = View {
+            key,
+            auth,
+            running,
+            ..Default::default()
+        };
+        let layout = Layout::launcher(&bg, &portrait, 1., &v, None);
+        assert!(layout.buttons.iter().any(|b| b.0 == Start && b.2 == title));
+        assert!(layout.buttons.iter().any(|b| b.0 == secondary));
     }
 }
 #[test]
