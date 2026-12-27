@@ -1,12 +1,12 @@
 [package]
-name = "voicepet"
-version = "0.8.0"
+name = "dictapet-rust"
+version = "0.8.1"
 edition = "2024"
-description = "VoicePet 语音桌宠"
+description = "DictaPet 语音桌宠"
 build = "build.rs"
 
 [[bin]]
-name = "VoicePet"
+name = "DictaPet"
 path = "src/main.rs"
 
 [features]

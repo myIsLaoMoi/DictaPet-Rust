@@ -1,4 +1,4 @@
-//! Robust audio, recognition, persistence, and window primitives for VoicePet.
+//! Robust audio, recognition, persistence, and window primitives for DictaPet.
 #![deny(unsafe_op_in_unsafe_fn)]
 use std::f64::consts::PI;
 pub const MAX_RECORDING_SECONDS: f64 = 118.0;

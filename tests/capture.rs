@@ -7,7 +7,7 @@ use std::{
 };
 
 fn launch() -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_VoicePet"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_DictaPet"))
         .creation_flags(0x08000000)
         .arg("--simulate-capture")
         .stdin(Stdio::piped())

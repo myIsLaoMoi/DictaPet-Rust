@@ -223,7 +223,7 @@ impl Layout {
             hover,
         };
         let c = &mut ui.paint;
-        c.left([72, 34, 105], "VoicePet", 21, true, INK);
+        c.left([72, 34, 112], "DictaPet", 21, true, INK);
         let (badge, ink, fill) = v.badge();
         let w = if badge.chars().count() == 3 { 82 } else { 95 };
         let x = 603 - w;
@@ -330,7 +330,7 @@ impl Layout {
     }
     fn preferences(&mut self, v: &View, portrait: &Pixmap) {
         let c = &mut self.paint;
-        c.left([177, 34, 120], "/   偏好设置", 16, true, SECONDARY);
+        c.left([184, 34, 120], "/   偏好设置", 16, true, SECONDARY);
         c.left([81, 103, 164], "DeepSeek API Key", 17, true, INK);
         c.line(&[(245, 96), (245, 111)], 0xd8e1f4, 1.);
         let (label, ink) = v.key_label();

@@ -11,37 +11,67 @@ use winreg::{
     types::{FromRegValue, ToRegValue},
 };
 
-const PATH: &str = r"Software\VoicePet\Rust";
+struct SettingsLocation {
+    registry: &'static str,
+    local: &'static str,
+    portable: &'static str,
+}
+const CURRENT: SettingsLocation = SettingsLocation {
+    registry: r"Software\DictaPet",
+    local: "DictaPet",
+    portable: "DictaPet.data",
+};
+// v1–v6 used these identifiers. Only read them when the new setting is absent.
+const LEGACY: SettingsLocation = SettingsLocation {
+    registry: r"Software\VoicePet\Rust",
+    local: r"VoicePet\Rust",
+    portable: "VoicePet.data",
+};
 // Only numeric preferences and window coordinates can use this fallback.
-fn local_file(name: &str) -> Option<PathBuf> {
+fn local_file(location: &SettingsLocation, name: &str) -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     dir.is_absolute()
-        .then(|| dir.join(r"VoicePet\Rust").join(format!("{name}.json")))
+        .then(|| dir.join(location.local).join(format!("{name}.json")))
 }
-fn portable_file(name: &str) -> Option<PathBuf> {
+fn portable_file(location: &SettingsLocation, name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
     Some(
         exe.parent()?
-            .join("VoicePet.data")
+            .join(location.portable)
             .join(profile.file_name()?)
             .join(format!("{name}.json")),
     )
 }
-fn settings_files(name: &str) -> impl Iterator<Item = PathBuf> {
-    [local_file(name), portable_file(name)]
+fn settings_files(location: &SettingsLocation, name: &str) -> impl Iterator<Item = PathBuf> {
+    [local_file(location, name), portable_file(location, name)]
         .into_iter()
         .flatten()
 }
 fn read_number<T: FromRegValue + std::str::FromStr>(name: &str) -> io::Result<T> {
-    if let Some(file) = settings_files(name).find(|p| p.exists()) {
+    fallback_if_missing(read_at(&CURRENT, name), || read_at(&LEGACY, name))
+}
+fn fallback_if_missing<T>(
+    current: io::Result<T>,
+    legacy: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    match current {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => legacy(),
+        other => other,
+    }
+}
+fn read_at<T: FromRegValue + std::str::FromStr>(
+    location: &SettingsLocation,
+    name: &str,
+) -> io::Result<T> {
+    if let Some(file) = settings_files(location, name).find(|p| p.exists()) {
         return fs::read_to_string(file)?
             .trim()
             .parse()
             .map_err(|_| io::ErrorKind::InvalidData.into());
     }
     RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(PATH, KEY_QUERY_VALUE)?
+        .open_subkey_with_flags(location.registry, KEY_QUERY_VALUE)?
         .get_value(name)
 }
 fn write_registry<T: FromRegValue + ToRegValue + PartialEq>(
@@ -49,7 +79,7 @@ fn write_registry<T: FromRegValue + ToRegValue + PartialEq>(
     value: &T,
 ) -> io::Result<()> {
     let (k, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey_with_flags(PATH, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        .create_subkey_with_flags(CURRENT.registry, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
     k.set_value(name, value)?;
     if k.get_value::<T, _>(name)? != *value {
         return Err(io::Error::other("注册表回读不一致"));
@@ -61,14 +91,14 @@ fn write_number<T: FromRegValue + ToRegValue + PartialEq + std::fmt::Display>(
     value: T,
 ) -> io::Result<()> {
     // Use the same priority as read_number once a fallback has been created.
-    if let Some(file) = settings_files(name).find(|p| p.exists()) {
+    if let Some(file) = settings_files(&CURRENT, name).find(|p| p.exists()) {
         return write_local_number(&file, &value);
     }
     let Err(reg) = write_registry(name, &value) else {
         return Ok(());
     };
     let mut errors = format!("注册表{}", short_error(&reg));
-    for file in settings_files(name) {
+    for file in settings_files(&CURRENT, name) {
         match write_local_number(&file, &value) {
             Ok(()) => return Ok(()),
             Err(e) => errors.push_str(&format!("，文件{}", short_error(&e))),
@@ -179,7 +209,13 @@ impl Key {
         resolve().map(|p| p.0).unwrap_or(Self::Failed)
     }
 }
-const TARGETS: [&str; 2] = ["VoicePet.DeepSeek", "DeepSeek API Key@VoicePet.DeepSeek"];
+// New writes use the first target. Keep older entries available for upgrades
+// and for the user's explicit "clear local key" action.
+const TARGETS: [&str; 3] = [
+    "DictaPet.DeepSeek",
+    "VoicePet.DeepSeek",
+    "DeepSeek API Key@VoicePet.DeepSeek",
+];
 const ACCOUNT: &str = "DeepSeek API Key";
 struct Entry(*mut CREDENTIALW);
 impl Drop for Entry {
@@ -372,7 +408,7 @@ impl CopyRecord {
 #[test]
 fn local_settings_can_be_replaced() {
     let dir = PathBuf::from("target").join(format!(
-        "voicepet-prefs-{}-{}",
+        "dictapet-prefs-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -387,6 +423,21 @@ fn local_settings_can_be_replaced() {
     }
     fs::remove_file(file).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+#[test]
+fn renamed_settings_only_fall_back_when_missing() {
+    assert_eq!(fallback_if_missing(Ok(21), || panic!()).unwrap(), 21);
+    assert_eq!(
+        fallback_if_missing(Err(io::ErrorKind::NotFound.into()), || Ok(22)).unwrap(),
+        22
+    );
+    let denied = io::ErrorKind::PermissionDenied;
+    assert_eq!(
+        fallback_if_missing::<u32>(Err(denied.into()), || panic!())
+            .unwrap_err()
+            .kind(),
+        denied
+    );
 }
 #[test]
 fn preferences_round_trip() {

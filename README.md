@@ -1,14 +1,16 @@
-# VoicePet 语音桌宠 · Rust 版
+# DictaPet-Rust
 
-双击本地的 `dist/VoicePet.exe` 打开启动台。Windows x64 单文件程序，图片和图标已嵌入。日常使用无需 Python、Qt 或 Rust 开发环境。
+**DictaPet** 是一只可以把语音转成文字的 Windows 桌宠。点击录音，在气泡里编辑或复制识别结果，闲时可以把它拖到屏幕边缘收起。
 
-本仓库只管理 Rust 项目。当前为第六版 `v6`（程序版本 `0.8.0`），支持四边自动收起和探头唤醒。`v5`（`0.7.0`）加入点击回弹、识别成功表情和气泡弹出动画。`v4`（`0.6.0`）加入桌宠待机动作与鼠标互动。`v3`（`0.5.0`）保留桌宠状态和识别气泡改版。`v2`（`0.4.0`）保留启动台和设置页改版，`v1`（`0.3.1`）保留美化前的第一版。各版截图、已完成的功能和未验证的部分见[版本记录](CHANGELOG.md)。仓库不包含 `dist/`，从源码获取项目后可按下方的[重建步骤](#实现与重建)生成程序。
+双击本地的 `dist/DictaPet.exe` 打开启动台。Windows x64 单文件程序，图片和图标已嵌入。日常使用无需 Python、Qt 或 Rust 开发环境。
+
+当前为第七版 `v7`（程序版本 `0.8.1`）。各版截图、已完成的功能和未验证的部分见[版本记录](CHANGELOG.md)。仓库不包含 `dist/`，从源码获取项目后可按下方的[重建步骤](#实现与重建)生成程序。
 
 ![启动台](docs/launcher.png)
 
 ## 使用
 
-1. 打开设置，粘贴 DeepSeek API Key。输入框右侧的眼睛图标可显示或隐藏本次输入。可先点“测试连接”，通过后点“保存设置”。输入框留空时沿用原配置。当前 Windows 用户的 VoicePet 凭据优先于环境变量 `DEEPSEEK_API_KEY`。
+1. 打开设置，粘贴 DeepSeek API Key。输入框右侧的眼睛图标可显示或隐藏本次输入。可先点“测试连接”，通过后点“保存设置”。输入框留空时沿用原配置。当前 Windows 用户的 DictaPet 凭据优先于环境变量 `DEEPSEEK_API_KEY`。
 2. 点击“唤醒桌宠”。单击角色开始录音，再单击结束。最长 118 秒。录音会在停止后发送给 DeepSeek 识别，服务可能产生费用。
 3. 识别气泡会随文字增减调整高度，最多同时显示七行，长文可滚动查看。点“复制”成功后会显示绿色对勾，再次编辑后需重新复制。在桌宠或气泡上按 Esc 可关闭气泡。拖动桌宠可保存位置，右键菜单可打开启动台、收起或退出。
 4. 录音或识别时，打开启动台、收起或退出会取消当前任务。已经发出的数据无法撤回，取消后不会交付迟到的结果。再次启动程序会找回窗口，忙碌时不会中断正在执行的任务。
@@ -43,17 +45,17 @@
 
 “测试连接”会用输入框中的新 Key 请求 DeepSeek 模型列表。输入框留空时测试当前配置。此操作不会录音、上传音频或保存密钥。验证通过只表示这次模型列表请求成功，实际转写还取决于语音接口权限和账户余额。程序重启后会重新显示“未验证”，不会自动联网测试。
 
-**原版和新版使用同一个 Windows 凭据管理器条目**。替换或清除并保存会同时影响原版，环境变量不受影响。保存后程序会按实际识别时的读取顺序核对新 Key。出现 HTTP 401 时，请重新检查 Key 并测试连接。HTTP 402 表示余额不足，HTTP 429 表示请求过于频繁。
+新密钥保存在 Windows 凭据管理器的 `DictaPet.DeepSeek` 条目中。未配置新密钥时，程序会尝试沿用旧版凭据。**点击“清除”并保存会一并删除旧版共用的本机凭据**，环境变量不受影响。保存后程序会按实际识别时的读取顺序核对新 Key。出现 HTTP 401 时，请重新检查 Key 并测试连接。HTTP 402 表示余额不足，HTTP 429 表示请求过于频繁。
 
-密钥和偏好分别保存。偏好与桌宠位置默认写入当前用户注册表 `Software\VoicePet\Rust`。如果写入失败，程序会依次尝试 `%LOCALAPPDATA%\VoicePet\Rust` 和程序旁的 `VoicePet.data\用户目录名`，下次优先读取已有文件。`Settings.json` 和 `Position.json` 只保存数字，不包含密钥。
+密钥和偏好分别保存。偏好与桌宠位置默认写入当前用户注册表 `Software\DictaPet`。如果写入失败，程序会依次尝试 `%LOCALAPPDATA%\DictaPet` 和程序旁的 `DictaPet.data\用户目录名`，下次优先读取已有文件。`Settings.json` 和 `Position.json` 只保存数字，不包含密钥。升级后，如果新位置没有对应设置，程序会尝试读取旧版的偏好与桌宠位置。
 
 自动复制默认关闭，启用后，清理功能只尝试移除本程序自动写入且仍未改变的文本。手动复制的文本保留。系统剪贴板历史与云同步受 Windows 或组织策略影响。
 
 ## 离线演示与自检
 
 ```powershell
-.\dist\VoicePet.exe --demo
-Start-Process -FilePath .\dist\VoicePet.exe -ArgumentList '--self-check','self-check.json' -Wait
+.\dist\DictaPet.exe --demo
+Start-Process -FilePath .\dist\DictaPet.exe -ArgumentList '--self-check','self-check.json' -Wait
 ```
 
 演示模式使用模拟录音和示例文本，不访问麦克风、网络、凭据库或剪贴板，不保存偏好。自检解码内嵌图像并枚举音频输入设备，不采集声音，也不验证 API Key。
@@ -76,7 +78,7 @@ cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
 cargo build --locked --release
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item target\release\VoicePet.exe dist\VoicePet.exe
+Copy-Item -LiteralPath target\release\DictaPet.exe -Destination dist\DictaPet.exe
 ```
 
 测试覆盖 118 秒模拟音频、重采样通带和阻带、WAV、识别响应校验、偏好、页面绘制和录音子进程通信。离线演示已检查启动台、设置切换、唤醒、二次启动、模拟识别、编辑、关闭和退出。未使用真实录音、付费接口、真实凭据写入或系统剪贴板覆盖进行验证。没有复现原版的间歇性闪退，仍无法确定其根因。

@@ -11,7 +11,7 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().unwrap_or_default();
     if mode == "--self-check" {
-        let report = voicepet::run_self_check();
+        let report = dictapet_rust::run_self_check();
         let Some(path) = args.next() else {
             std::process::exit(2)
         };
@@ -32,7 +32,7 @@ fn main() {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 std::ptr::null_mut(),
                 draw::wide(e).as_ptr(),
-                draw::wide("VoicePet").as_ptr(),
+                draw::wide("DictaPet").as_ptr(),
                 16,
             );
         }

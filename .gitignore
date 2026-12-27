@@ -5,7 +5,7 @@
 /self-check.json
 
 # 本机偏好和密钥配置
-VoicePet.data/
+*.data/
 .env
 .env.*
 !.env.example

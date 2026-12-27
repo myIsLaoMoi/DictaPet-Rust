@@ -531,7 +531,7 @@ struct PetDrag {
     origin: POINT,
     moved: bool,
 }
-type ProbeResult = std::result::Result<(), voicepet::Error>;
+type ProbeResult = std::result::Result<(), dictapet_rust::Error>;
 struct Probe {
     result: Receiver<ProbeResult>,
     // Dropping the sender cancels the worker when the input or page changes.
@@ -542,7 +542,7 @@ impl Probe {
         let (tx, result) = mpsc::channel();
         let (cancel, abort) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
-            .name("voicepet-key-test".into())
+            .name("dictapet-key-test".into())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -553,7 +553,7 @@ impl Probe {
                 rt.block_on(async {
                     tokio::select! {biased;
                         _=abort=>{},
-                        reply=voicepet::test_connection(&key)=>{let _=tx.send(reply);}
+                        reply=dictapet_rust::test_connection(&key)=>{let _=tx.send(reply);}
                     }
                 });
             })?;
@@ -565,7 +565,7 @@ impl Probe {
 }
 fn entry_value(raw: &str) -> Result<&str> {
     let key = raw.trim();
-    if !raw.is_empty() && voicepet::validate_key(key).is_err() {
+    if !raw.is_empty() && dictapet_rust::validate_key(key).is_err() {
         return Err("请检查 API Key 的长度、空格和无效字符。");
     }
     Ok(key)
@@ -613,7 +613,7 @@ impl App {
                 .clamp(0.5, 3.);
             let w = px(760, k);
             let h = px(528, k);
-            let home = make(class, "VoicePet", WS_EX_APPWINDOW, w, h)?;
+            let home = make(class, "DictaPet", WS_EX_APPWINDOW, w, h)?;
             // Offline demo windows can be selected individually by UI test clients.
             let float_style = if demo {
                 WS_EX_APPWINDOW
@@ -621,13 +621,13 @@ impl App {
                 WS_EX_TOOLWINDOW
             };
             let pet = make(
-                &wide("VoicePet.TransparentSprite"),
-                "VoicePet · 点击录音，右键打开菜单",
+                &wide("DictaPet.TransparentSprite"),
+                "DictaPet · 点击录音，右键打开菜单",
                 WS_EX_LAYERED | float_style,
                 1,
                 1,
             )?;
-            let bubble = make(class, "VoicePet · 识别结果", float_style, 1, 1)?;
+            let bubble = make(class, "DictaPet · 识别结果", float_style, 1, 1)?;
             pos(
                 home,
                 POINT {
@@ -1166,7 +1166,7 @@ impl App {
             let done = match probe.result.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(voicepet::Error::Network(
+                Err(TryRecvError::Disconnected) => Some(Err(dictapet_rust::Error::Network(
                     "连接测试中断，请重试。".into(),
                 ))),
             };
@@ -1188,7 +1188,7 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        *status = if e == voicepet::Error::Unauthorized {
+                        *status = if e == dictapet_rust::Error::Unauthorized {
                             Auth::Rejected
                         } else {
                             Auth::Unknown
@@ -1505,7 +1505,7 @@ impl App {
                     },
                 ),
                 (3, "收起桌宠"),
-                (4, "退出 VoicePet"),
+                (4, "退出 DictaPet"),
             ] {
                 if id == 4 {
                     AppendMenuW(m, MF_SEPARATOR, 0, null());
@@ -1830,14 +1830,14 @@ pub fn run(demo: bool) -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let class = wide(if demo {
-            "VoicePet.Rust.Demo"
+            "DictaPet.Demo"
         } else {
-            "VoicePet.Rust.Main"
+            "DictaPet.Main"
         });
         let name = wide(if demo {
-            r"Local\VoicePet.Rust.Demo"
+            r"Local\DictaPet.Demo"
         } else {
-            r"Local\VoicePet.Rust.Main"
+            r"Local\DictaPet.Main"
         });
         let instance = Guard(CreateMutexW(null(), 0, name.as_ptr()));
         if instance.0.is_null() {
@@ -1845,7 +1845,7 @@ pub fn run(demo: bool) -> Result<()> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             for _ in 0..20 {
-                let h = FindWindowW(class.as_ptr(), wide("VoicePet").as_ptr());
+                let h = FindWindowW(class.as_ptr(), wide("DictaPet").as_ptr());
                 if !h.is_null() {
                     PostMessageW(h, WAKE, 0, 0);
                     break;
@@ -1868,7 +1868,7 @@ pub fn run(demo: bool) -> Result<()> {
             return Err(FAILURE);
         }
         // CS_DROPSHADOW would outline the transparent part of the sprite.
-        let pet_class = wide("VoicePet.TransparentSprite");
+        let pet_class = wide("DictaPet.TransparentSprite");
         if RegisterClassW(&WNDCLASSW {
             style: 0,
             lpszClassName: pet_class.as_ptr(),

@@ -4,6 +4,7 @@ use cpal::{
     SampleFormat as F,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use dictapet_rust::{Error, resample_mono, transcribe, validate_capture, wav_bytes};
 use std::{
     io::{Read, Write},
     process::Stdio,
@@ -19,7 +20,6 @@ use tokio::{
     sync::oneshot,
     time::timeout,
 };
-use voicepet::{Error, resample_mono, transcribe, validate_capture, wav_bytes};
 const DEVICE: &str = "无法使用麦克风。请检查默认输入设备和麦克风权限后重试。";
 const STOPPED: &str = "录音进程已中断，请检查音频设备后重试。";
 const SHORT: &str = "录音太短，请点击桌宠开始说话，说完后再点一次。";
@@ -180,7 +180,7 @@ impl Job {
         let (cancel, abort) = oneshot::channel();
         // Every job has a private receiver. Dropping it also prevents late delivery to a new recording.
         std::thread::Builder::new()
-            .name("voicepet-session".into())
+            .name("dictapet-session".into())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
