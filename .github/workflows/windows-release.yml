@@ -1,0 +1,58 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish DictaPet for Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check the release version
+        shell: pwsh
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust toolchain setup failed' }
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Could not read the package version' }
+          $version = $metadata.packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Expected tag v$version" }
+
+      - name: Run tests
+        run: cargo test --locked --release
+
+      - name: Build the Windows executable
+        run: cargo build --locked --release --bin DictaPet
+
+      - name: Verify the executable and generate a checksum
+        shell: pwsh
+        run: |
+          $exe = Get-Item -LiteralPath target/release/DictaPet.exe
+          if ($exe.VersionInfo.ProductName -cne 'DictaPet' -or "v$($exe.VersionInfo.ProductVersion)" -cne $env:GITHUB_REF_NAME) {
+            throw 'Unexpected Windows product name or version'
+          }
+          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  DictaPet.exe" | Set-Content -LiteralPath target/release/DictaPet.exe.sha256 -Encoding ascii
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @'
+          Windows x64 单文件版。下载 DictaPet.exe 即可运行，无需安装 Rust 或 Python。
+          语音识别需配置自己的 DeepSeek API Key，录音结束后会发送给 DeepSeek 转写，可能产生费用。
+          DictaPet.exe.sha256 用于校验下载文件。
+          '@
+          gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "DictaPet $env:GITHUB_REF_NAME · Windows x64" --notes "$notes" target/release/DictaPet.exe target/release/DictaPet.exe.sha256
