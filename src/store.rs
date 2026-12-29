@@ -136,6 +136,7 @@ pub struct Prefs {
     pub pin: bool,
     pub auto: bool,
     pub erase: bool,
+    pub autostart: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -144,6 +145,7 @@ impl Default for Prefs {
             pin: true,
             auto: false,
             erase: true,
+            autostart: false,
         }
     }
 }
@@ -163,6 +165,7 @@ impl Prefs {
             pin: bits & 4 != 0,
             auto: bits & 8 != 0,
             erase: bits & 16 != 0,
+            autostart: false,
         }
     }
     pub fn load() -> Self {
@@ -447,5 +450,6 @@ fn preferences_round_trip() {
         }
     }
     assert!(!Prefs::decode(0xffff).auto);
-    assert!(!Prefs::default().auto)
+    assert!(!Prefs::default().auto);
+    assert!(!Prefs::default().autostart)
 }

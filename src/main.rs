@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod autostart;
 mod dock;
 mod draw;
 mod motion;
@@ -27,7 +28,10 @@ fn main() {
         session::child(mode == "--simulate-capture");
         return;
     }
-    if let Err(e) = app::run(mode == "--demo" || cfg!(feature = "offline-demo")) {
+    if let Err(e) = app::run(
+        mode == "--demo" || cfg!(feature = "offline-demo"),
+        mode == "--autostart",
+    ) {
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 std::ptr::null_mut(),

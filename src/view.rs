@@ -20,6 +20,7 @@ pub enum Action {
     Medium,
     Large,
     Pin,
+    Autostart,
     Auto,
     Erase,
     Save,
@@ -48,6 +49,23 @@ enum Icon {
     Eye { revealed: bool },
 }
 
+#[derive(Clone, Copy)]
+enum SettingIcon {
+    Size,
+    Pin,
+    Autostart,
+    Copy,
+    Erase,
+}
+#[derive(Clone, Copy)]
+struct SettingRow {
+    id: Action,
+    title: &'static str,
+    hint: &'static str,
+    value: f32,
+    icon: SettingIcon,
+}
+
 fn sliders(c: &mut Canvas, x: i32, y: i32, ink: u32) {
     for (dy, dx) in [(-4, -3), (4, 3)] {
         c.line(&[(x - 7, y + dy), (x + 7, y + dy)], ink, 1.6);
@@ -66,6 +84,107 @@ fn arrow(c: &mut Canvas, x: i32, y: i32, direction: i32, ink: u32) {
 }
 fn checkmark(c: &mut Canvas, x: i32, y: i32, ink: u32) {
     c.line(&[(x - 6, y), (x - 2, y + 4), (x + 7, y - 5)], ink, 2.);
+}
+fn setting_icon(c: &mut Canvas, kind: SettingIcon, x: i32, y: i32, ink: u32) {
+    match kind {
+        SettingIcon::Size => {
+            c.line(
+                &[
+                    (x - 8, y - 5),
+                    (x - 8, y - 9),
+                    (x - 4, y - 9),
+                    (x - 4, y - 7),
+                    (x + 4, y - 7),
+                    (x + 4, y - 9),
+                    (x + 8, y - 9),
+                    (x + 8, y - 5),
+                ],
+                ink,
+                1.8,
+            );
+            c.line(
+                &[
+                    (x - 8, y + 5),
+                    (x - 8, y + 9),
+                    (x - 4, y + 9),
+                    (x - 4, y + 7),
+                    (x + 4, y + 7),
+                    (x + 4, y + 9),
+                    (x + 8, y + 9),
+                    (x + 8, y + 5),
+                ],
+                ink,
+                1.8,
+            );
+            c.rect([x - 3, y - 3, 6, 6], 1, ink);
+        }
+        SettingIcon::Pin => {
+            c.line(&[(x - 5, y - 5), (x + 5, y + 5)], ink, 1.8);
+            c.line(&[(x - 7, y - 3), (x - 3, y - 7), (x + 6, y + 2)], ink, 1.8);
+            c.line(&[(x - 5, y + 5), (x - 1, y + 1)], ink, 1.8);
+            c.line(&[(x - 5, y + 5), (x - 8, y + 8)], ink, 1.8);
+        }
+        SettingIcon::Autostart => {
+            c.line(&[(x - 1, y - 8), (x - 1, y + 4)], ink, 1.8);
+            c.line(&[(x - 5, y), (x - 1, y + 4), (x + 3, y)], ink, 1.8);
+            c.line(
+                &[
+                    (x + 6, y - 5),
+                    (x + 8, y - 2),
+                    (x + 8, y + 5),
+                    (x + 5, y + 8),
+                    (x - 5, y + 8),
+                ],
+                ink,
+                1.8,
+            );
+        }
+        SettingIcon::Copy => {
+            c.line(
+                &[
+                    (x - 5, y - 7),
+                    (x + 4, y - 7),
+                    (x + 8, y - 3),
+                    (x + 8, y + 6),
+                    (x + 5, y + 9),
+                    (x - 4, y + 9),
+                    (x - 7, y + 6),
+                    (x - 7, y - 4),
+                ],
+                ink,
+                1.8,
+            );
+            c.line(
+                &[
+                    (x - 8, y + 4),
+                    (x - 10, y + 2),
+                    (x - 10, y - 6),
+                    (x - 6, y - 10),
+                    (x + 3, y - 10),
+                ],
+                ink,
+                1.8,
+            );
+        }
+        SettingIcon::Erase => {
+            c.line(
+                &[
+                    (x - 7, y + 4),
+                    (x - 2, y - 7),
+                    (x + 2, y - 9),
+                    (x + 8, y - 3),
+                    (x + 7, y + 1),
+                    (x + 2, y + 6),
+                    (x - 7, y + 6),
+                    (x - 7, y + 4),
+                ],
+                ink,
+                1.8,
+            );
+            c.line(&[(x - 2, y - 7), (x + 7, y + 1)], ink, 1.8);
+            c.line(&[(x - 9, y + 9), (x + 7, y + 9)], ink, 1.8);
+        }
+    }
 }
 impl Layout {
     fn button(&mut self, id: Action, b: Box2, name: &'static str) {
@@ -184,18 +303,20 @@ impl Layout {
             Icon::Options => sliders(c, a, d, ink),
         }
     }
-    fn toggle(&mut self, id: Action, y: i32, title: &'static str, hint: &str, value: f32) {
-        self.buttons.push(Button(id, [49, y - 24, 662, 48], title));
+    fn toggle(&mut self, row: SettingRow, y: i32, height: i32) {
+        self.buttons
+            .push(Button(row.id, [49, y - height / 2, 662, height], row.title));
         let c = &mut self.paint;
-        let hot = self.hover == Some(id);
+        let hot = self.hover == Some(row.id);
+        setting_icon(c, row.icon, 61, y, if hot { ACCENT } else { INK });
         c.left(
             [82, y, 180],
-            title,
+            row.title,
             15,
             true,
             if hot { ACCENT } else { INK },
         );
-        c.left([272, y, 382], hint, 13, false, SECONDARY);
+        c.left([272, y, 382], row.hint, 13, false, SECONDARY);
         let (off, on) = if hot {
             (0xa9badb, 0x344ae1)
         } else {
@@ -204,10 +325,10 @@ impl Layout {
         c.shade(
             [667, y - 12, 44, 24],
             12,
-            mix(off, 0x487ffc, value),
-            mix(off, on, value),
+            mix(off, 0x487ffc, row.value),
+            mix(off, on, row.value),
         );
-        let x = 670 + (20. * value).round() as i32;
+        let x = 670 + (20. * row.value).round() as i32;
         c.rect([x, y - 9, 18, 18], 9, WHITE);
     }
     pub fn launcher(
@@ -329,35 +450,85 @@ impl Layout {
         self.button(id, [235, 279, 126, 48], name);
     }
     fn preferences(&mut self, v: &View, portrait: &Pixmap) {
-        let c = &mut self.paint;
-        c.left([184, 34, 120], "/   偏好设置", 16, true, SECONDARY);
-        c.left([81, 103, 164], "DeepSeek API Key", 17, true, INK);
-        c.line(&[(245, 96), (245, 111)], 0xd8e1f4, 1.);
-        let (label, ink) = v.key_label();
-        c.left([258, 104, 449], &label, 13, false, ink);
-        if v.focused && !v.clear {
-            c.rect([47, 125, 486, 48], 14, 0xe6ebff);
-        }
-        let edge = if v.clear {
-            0xf0bfaa
-        } else if v.focused {
-            ACCENT
-        } else {
-            0xcfdbf3
-        };
-        c.rect([50, 128, 480, 42], 11, edge);
-        c.rect([51, 129, 478, 40], 10, 0xf8faff);
-        c.left(
-            [50, 188, 660],
-            if v.clear {
-                "保存后将清除本机 Key，环境变量不受影响。"
+        {
+            let c = &mut self.paint;
+            c.left([184, 34, 120], "/   偏好设置", 16, true, SECONDARY);
+            c.left([81, 103, 164], "DeepSeek API Key", 17, true, INK);
+            c.line(&[(245, 96), (245, 111)], 0xd8e1f4, 1.);
+            let (label, ink) = v.key_label();
+            c.left([258, 104, 449], &label, 13, false, ink);
+            if v.focused && !v.clear {
+                c.rect([47, 125, 486, 48], 14, 0xe6ebff);
+            }
+            let edge = if v.clear {
+                0xf0bfaa
+            } else if v.focused {
+                ACCENT
             } else {
-                "保存后替换原密钥，留空则沿用当前配置。"
+                0xcfdbf3
+            };
+            c.rect([50, 128, 480, 42], 11, edge);
+            c.rect([51, 129, 478, 40], 10, 0xf8faff);
+            c.left(
+                [50, 188, 660],
+                if v.clear {
+                    "保存后将清除本机 Key，环境变量不受影响。"
+                } else {
+                    "保存后替换原密钥，留空则沿用当前配置。"
+                },
+                13,
+                false,
+                if v.clear { WARN } else { SECONDARY },
+            );
+            c.rect([49, 247, 662, 208], 13, WHITE);
+        }
+        const ROWS_TOP: i32 = 294;
+        const ROWS_BOTTOM: i32 = 455;
+        let rows = [
+            SettingRow {
+                id: Pin,
+                title: "始终置顶",
+                hint: "让桌宠显示在其他窗口上方",
+                value: v.level(Pin, v.draft.pin),
+                icon: SettingIcon::Pin,
             },
-            13,
-            false,
-            if v.clear { WARN } else { SECONDARY },
-        );
+            SettingRow {
+                id: Autostart,
+                title: "开机自启动",
+                hint: "登录 Windows 后自动唤醒桌宠",
+                value: v.level(Autostart, v.draft.autostart),
+                icon: SettingIcon::Autostart,
+            },
+            SettingRow {
+                id: Auto,
+                title: "识别后自动复制",
+                hint: "系统剪贴板可能保留或同步识别内容",
+                value: v.level(Auto, v.draft.auto),
+                icon: SettingIcon::Copy,
+            },
+            SettingRow {
+                id: Erase,
+                title: "关闭时清理自动复制",
+                hint: "只清理本应用自动复制且未改动的文字",
+                value: v.level(Erase, v.draft.erase),
+                icon: SettingIcon::Erase,
+            },
+        ];
+        let row_height = (ROWS_BOTTOM - ROWS_TOP) / rows.len() as i32;
+        for (i, row) in rows.into_iter().enumerate() {
+            let y = ROWS_TOP + row_height * i as i32 + row_height / 2;
+            self.paint.line(
+                &[
+                    (49, ROWS_TOP + row_height * i as i32),
+                    (711, ROWS_TOP + row_height * i as i32),
+                ],
+                0xd8e3f7,
+                1.,
+            );
+            self.toggle(row, y, row_height);
+        }
+        let c = &mut self.paint;
+        setting_icon(c, SettingIcon::Size, 61, 268, INK);
         c.left([82, 268, 180], "桌宠大小", 15, true, INK);
         c.rect([411, 248, 300, 41], 13, 0xeff3fc);
         for (i, (id, name, w, h)) in [
@@ -389,27 +560,6 @@ impl Layout {
                 true,
             );
         }
-        self.toggle(
-            Pin,
-            326,
-            "始终置顶",
-            "让桌宠显示在其他窗口上方",
-            v.level(Pin, v.draft.pin),
-        );
-        self.toggle(
-            Auto,
-            377,
-            "识别后自动复制",
-            "系统剪贴板可能保留或同步识别内容",
-            v.level(Auto, v.draft.auto),
-        );
-        self.toggle(
-            Erase,
-            428,
-            "关闭时清理自动复制",
-            "只清理本应用自动复制且未改动的文字",
-            v.level(Erase, v.draft.erase),
-        );
         self.icon(Reveal, [488, 132, 34, 34], Icon::Eye { revealed: v.reveal });
         self.button(
             Test,

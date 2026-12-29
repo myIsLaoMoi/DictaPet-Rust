@@ -2,9 +2,9 @@
 
 **DictaPet** 是一只可以把语音转成文字的 Windows 桌宠。点击录音，在气泡里编辑或复制识别结果，闲时可以把它拖到屏幕边缘收起。
 
-双击本地的 `dist/DictaPet.exe` 打开启动台。Windows x64 单文件程序，图片和图标已嵌入。日常使用无需 Python、Qt 或 Rust 开发环境。
+从 [GitHub Releases](https://github.com/myIsLaoMoi/DictaPet-Rust/releases/latest) 下载 `DictaPet.exe`，双击打开启动台。Windows x64 单文件程序，图片和图标已嵌入。日常使用无需 Python、Qt 或 Rust 开发环境。
 
-当前为第七版 `v7`（程序版本 `0.8.1`）。各版截图、已完成的功能和未验证的部分见[版本记录](CHANGELOG.md)。仓库不包含 `dist/`，从源码获取项目后可按下方的[重建步骤](#实现与重建)生成程序。
+当前为第八版 `v8`（程序版本 `0.9.0`）。各版截图、已完成的功能和未验证的部分见[版本记录](CHANGELOG.md)。仓库不包含 `dist/`，从源码获取项目后可按下方的[重建步骤](#实现与重建)生成程序。
 
 ![启动台](docs/launcher.png)
 
@@ -51,6 +51,8 @@
 
 自动复制默认关闭，启用后，清理功能只尝试移除本程序自动写入且仍未改变的文本。手动复制的文本保留。系统剪贴板历史与云同步受 Windows 或组织策略影响。
 
+设置中的“开机自启动”默认关闭。开启并保存后，登录 Windows 时会自动唤醒桌宠。关闭并保存会移除当前用户的启动项。自启动不会自动录音或自动测试 API Key，未配置 Key 时会打开设置页。移动程序前请先关闭自启动并保存，在新位置重新开启。
+
 ## 离线演示与自检
 
 ```powershell
@@ -66,6 +68,7 @@ Start-Process -FilePath .\dist\DictaPet.exe -ArgumentList '--self-check','self-c
 - `src/dock.rs` 处理工作区边缘、贴边等待和收起进度。
 - `src/motion.rs` 计算待机起伏、眨眼时机、悬停和拖动姿态。桌宠隐藏后停止动作计时。
 - `src/view.rs`、`src/view/floating.rs` 和 `src/draw.rs` 绘制启动台、开关、桌宠与气泡。按钮和输入框使用 Windows 控件。角色来自原项目的透明图片，背景在 `assets` 内。
+- `src/autostart.rs` 管理当前用户的 Windows 启动项。设置页只在用户保存时修改启动项。
 - `src/session.rs` 将设备采集隔离在短生命周期子进程中，使用匿名管道传输音频。单声道 16 位采集缓冲上限为 118 秒，设备采样率限于 8–192 kHz。每次任务有独立的取消信号和结果通道。
 - `src/lib.rs` 负责重采样、WAV、识别与自检。沿用原项目的 DeepSeek 语音接口，固定 HTTPS 地址，禁用重定向与自动重试。请求超时 120 秒，响应体按块读取并限制在 2 MiB 以内。
 - `src/store.rs` 处理 Windows 凭据、偏好和剪贴板。程序不保存录音或转写历史。

@@ -1,6 +1,7 @@
 //! The UI thread owns every HWND and bitmap. Native callbacks only paint or
 //! enqueue commands; window state changes happen back in the message loop.
 use crate::{
+    autostart,
     dock::{Dock, Edge},
     draw::*,
     motion::{Motion, POPUP_MS, TRANSITION_MS, popup_frame},
@@ -587,6 +588,7 @@ struct App {
     v: View,
     prefs: Prefs,
     demo: bool,
+    autostart: bool,
     hover: Option<Action>,
     drag: Option<PetDrag>,
     keys: Option<Receiver<Key>>,
@@ -602,7 +604,7 @@ struct App {
     started: Instant,
 }
 impl App {
-    fn create(class: &[u16], demo: bool) -> Result<Self> {
+    fn create(class: &[u16], demo: bool, autostart_requested: bool) -> Result<Self> {
         unsafe {
             let area = work(cursor());
             let width = area.right - area.left;
@@ -671,6 +673,7 @@ impl App {
                 v,
                 prefs,
                 demo,
+                autostart: autostart_requested && !demo,
                 hover: None,
                 drag: None,
                 keys: None,
@@ -697,8 +700,10 @@ impl App {
             }
             app.check();
             app.refresh(true)?;
-            ShowWindow(home, SW_SHOW);
-            SetForegroundWindow(home);
+            if !app.autostart {
+                ShowWindow(home, SW_SHOW);
+                SetForegroundWindow(home);
+            }
             Ok(app)
         }
     }
@@ -767,6 +772,15 @@ impl App {
         self.stop_motion();
         self.v.settings = settings;
         self.v.focused = false;
+        if settings && !self.demo {
+            match autostart::enabled() {
+                Ok(enabled) => self.prefs.autostart = enabled,
+                Err(e) => {
+                    self.v.notice =
+                        format!("无法确认开机自启动状态（{}）。", store::short_error(&e))
+                }
+            }
+        }
         self.v.draft = self.prefs;
         self.v.clear = false;
         self.v.editing = false;
@@ -783,6 +797,10 @@ impl App {
             SendMessageW(self.entry, EM_SETPASSWORDCHAR, 0x25cf, 0);
             EnableWindow(self.entry, 1);
             self.refresh(true)?;
+            if self.autostart {
+                show(self.home, true);
+                return Ok(());
+            }
             ShowWindow(self.home, SW_RESTORE);
             SetForegroundWindow(self.home);
             if settings {
@@ -808,8 +826,10 @@ impl App {
         self.paint_pet()?;
         show(self.home, false);
         show(self.pet, true);
-        unsafe {
-            SetForegroundWindow(self.pet);
+        if !self.autostart {
+            unsafe {
+                SetForegroundWindow(self.pet);
+            }
         }
         Ok(())
     }
@@ -1209,7 +1229,16 @@ impl App {
                 self.v.key = key;
                 self.keys = None;
                 self.timer();
-                self.refresh(false)?
+                if self.autostart {
+                    if key.ready() {
+                        self.wake()?;
+                    } else {
+                        self.launcher(true)?;
+                    }
+                    self.autostart = false;
+                } else {
+                    self.refresh(false)?
+                }
             }
         }
         while let Some(job) = &self.job {
@@ -1315,10 +1344,19 @@ impl App {
                     .map_err(|e| format!("无法确认密钥更改（{}）", store::short_error(&e)))
             });
         let prefs_result = self.v.draft.save();
+        let autostart_result =
+            if prefs_result.is_ok() && self.v.draft.autostart != self.prefs.autostart {
+                autostart::set_enabled(self.v.draft.autostart)
+            } else {
+                Ok(())
+            };
         if prefs_result.is_ok() {
             let resized = self.prefs.size != self.v.draft.size;
             if resized {
                 self.art = pet_art(pet_scale(self.k, self.v.draft.size))?;
+            }
+            if autostart_result.is_err() {
+                self.v.draft.autostart = self.prefs.autostart;
             }
             self.prefs = self.v.draft;
             self.refit_pet()?;
@@ -1377,13 +1415,16 @@ impl App {
         if !self.v.key.ready() || self.v.auth == Auth::Rejected {
             self.v.running = false;
         }
-        self.v.good = key_ok
-            && prefs_result.is_ok()
-            && self.v.auth != Auth::Rejected
-            && (clear || self.v.key.ready());
-        self.v.notice = match prefs_result {
-            Ok(()) => format!("{msg}。偏好已保存。"),
-            Err(e) => format!("{msg}。\n偏好未保存（{}）。", store::short_error(&e)),
+        let prefs_ok = prefs_result.is_ok() && autostart_result.is_ok();
+        self.v.good =
+            key_ok && prefs_ok && self.v.auth != Auth::Rejected && (clear || self.v.key.ready());
+        self.v.notice = match (prefs_result, autostart_result) {
+            (Ok(()), Ok(())) => format!("{msg}。偏好已保存。"),
+            (Err(e), _) => format!("{msg}。\n偏好未保存（{}）。", store::short_error(&e)),
+            (_, Err(e)) => format!(
+                "{msg}。\n偏好已保存，但开机自启动未更新（{}）。",
+                store::short_error(&e)
+            ),
         };
         self.refresh(true)
     }
@@ -1451,6 +1492,7 @@ impl App {
             }
             Small | Medium | Large => self.v.draft.size = id as usize - Small as usize,
             Pin => self.v.draft.pin ^= true,
+            Autostart => self.v.draft.autostart ^= true,
             Auto => self.v.draft.auto ^= true,
             Erase => self.v.draft.erase ^= true,
             Save => return self.save(),
@@ -1479,7 +1521,7 @@ impl App {
             }
         }
         self.v.notice.clear();
-        if matches!(id, Pin | Auto | Erase) {
+        if matches!(id, Pin | Autostart | Auto | Erase) {
             // The visual transition must never reschedule the audio or connection poll.
             if unsafe { SetTimer(self.home, SWITCH_TIMER, 16, None) } != 0 {
                 self.v.slide = Some((id, Instant::now()));
@@ -1699,6 +1741,7 @@ impl App {
                     }
                 }
                 WAKE => {
+                    self.autostart = false;
                     if self.job.is_some() {
                         SetForegroundWindow(self.pet);
                     } else if IsWindowVisible(self.home) != 0 {
@@ -1826,7 +1869,7 @@ impl Drop for Guard {
         }
     }
 }
-pub fn run(demo: bool) -> Result<()> {
+pub fn run(demo: bool, autostart_requested: bool) -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let class = wide(if demo {
@@ -1844,6 +1887,9 @@ pub fn run(demo: bool) -> Result<()> {
             return Err("无法初始化单实例保护。");
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if autostart_requested && !demo {
+                return Ok(());
+            }
             for _ in 0..20 {
                 let h = FindWindowW(class.as_ptr(), wide("DictaPet").as_ptr());
                 if !h.is_null() {
@@ -1878,7 +1924,7 @@ pub fn run(demo: bool) -> Result<()> {
         {
             return Err(FAILURE);
         }
-        let mut app = App::create(&class, demo)?;
+        let mut app = App::create(&class, demo, autostart_requested)?;
         let mut m = MSG::default();
         loop {
             match GetMessageW(&mut m, null_mut(), 0, 0) {
@@ -2290,6 +2336,9 @@ mod tests {
                 let frame = layout.paint.finish().unwrap();
                 if settings && k == 1.25 {
                     frame.export("target/settings-125.png")
+                }
+                if settings && k == 1. {
+                    frame.export("target/settings-saved.png")
                 }
             }
         }
