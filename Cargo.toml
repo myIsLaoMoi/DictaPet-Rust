@@ -1,6 +1,6 @@
 [package]
 name = "dictapet-rust"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 description = "DictaPet 语音桌宠"
 build = "build.rs"

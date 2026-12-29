@@ -4,7 +4,7 @@ use crate::{
 };
 use tiny_skia::Pixmap;
 mod floating;
-pub use floating::{Artwork, Bubble, Feedback, Pet};
+pub use floating::{Artwork, Bubble, Feedback, Pet, TranslationView};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Action {
@@ -28,6 +28,11 @@ pub enum Action {
     Dismiss,
     Hide,
     Test,
+    EnableTranslation,
+    ChooseLanguage,
+    Translate,
+    Original,
+    Translated,
 }
 use Action::*;
 pub struct Button(pub Action, pub Box2, pub &'static str);
@@ -51,6 +56,7 @@ enum Icon {
 
 #[derive(Clone, Copy)]
 enum SettingIcon {
+    Translation,
     Size,
     Pin,
     Autostart,
@@ -87,6 +93,9 @@ fn checkmark(c: &mut Canvas, x: i32, y: i32, ink: u32) {
 }
 fn setting_icon(c: &mut Canvas, kind: SettingIcon, x: i32, y: i32, ink: u32) {
     match kind {
+        SettingIcon::Translation => {
+            c.left([x - 9, y, 20], "译", 16, true, ink);
+        }
         SettingIcon::Size => {
             c.line(
                 &[
@@ -187,6 +196,23 @@ fn setting_icon(c: &mut Canvas, kind: SettingIcon, x: i32, y: i32, ink: u32) {
     }
 }
 impl Layout {
+    fn language_button(&mut self, rect: Box2, language: dictapet_rust::Language) {
+        let [x, y, w, h] = rect;
+        let hot = self.hover == Some(ChooseLanguage);
+        let ink = if hot { ACCENT } else { INK };
+        self.buttons
+            .push(Button(ChooseLanguage, rect, language.name()));
+        self.paint
+            .rect(rect, 9, if hot { 0xe2eaff } else { 0xeff3fc });
+        self.paint
+            .label([x + 2, y, w - 22, h], language.name(), 14, true, ink, true);
+        let (cx, cy) = (x + w - 15, y + h / 2);
+        self.paint.line(
+            &[(cx - 4, cy - 2), (cx, cy + 2), (cx + 4, cy - 2)],
+            ink,
+            1.6,
+        );
+    }
     fn button(&mut self, id: Action, b: Box2, name: &'static str) {
         let hot = self.hover == Some(id);
         self.buttons.push(Button(id, b, name));
@@ -211,8 +237,8 @@ impl Layout {
         } else {
             let (border, fill, ink) = match (id, hot) {
                 (Clear, true) => (0xefbcce, 0xfff5f8, 0xb82748),
-                (Test, true) => (0xb1c6fa, 0xe2eaff, 0x304adb),
-                (Test, false) => (0xdbe5ff, 0xeef3ff, 0x3955e7),
+                (Test | Translate, true) => (0xb1c6fa, 0xe2eaff, 0x304adb),
+                (Test | Translate, false) => (0xdbe5ff, 0xeef3ff, 0x3955e7),
                 (_, true) => (0x98b4fa, WHITE, ACCENT),
                 _ => (0xcbdaf6, 0xfdfdff, 0x344d81),
             };
@@ -304,8 +330,12 @@ impl Layout {
         }
     }
     fn toggle(&mut self, row: SettingRow, y: i32, height: i32) {
-        self.buttons
-            .push(Button(row.id, [49, y - height / 2, 662, height], row.title));
+        let left = if row.id == EnableTranslation { 644 } else { 49 };
+        self.buttons.push(Button(
+            row.id,
+            [left, y - height / 2, 711 - left, height],
+            row.title,
+        ));
         let c = &mut self.paint;
         let hot = self.hover == Some(row.id);
         setting_icon(c, row.icon, 61, y, if hot { ACCENT } else { INK });
@@ -513,6 +543,17 @@ impl Layout {
                 value: v.level(Erase, v.draft.erase),
                 icon: SettingIcon::Erase,
             },
+            SettingRow {
+                id: EnableTranslation,
+                title: "启用翻译",
+                hint: if v.draft.translation {
+                    "默认翻译语言"
+                } else {
+                    "校对原文后，手动点击翻译"
+                },
+                value: v.level(EnableTranslation, v.draft.translation),
+                icon: SettingIcon::Translation,
+            },
         ];
         let row_height = (ROWS_BOTTOM - ROWS_TOP) / rows.len() as i32;
         for (i, row) in rows.into_iter().enumerate() {
@@ -526,6 +567,9 @@ impl Layout {
                 1.,
             );
             self.toggle(row, y, row_height);
+            if row.id == EnableTranslation && v.draft.translation {
+                self.language_button([504, y - 13, 122, 26], v.draft.language);
+            }
         }
         let c = &mut self.paint;
         setting_icon(c, SettingIcon::Size, 61, 268, INK);

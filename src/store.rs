@@ -1,4 +1,5 @@
 use crate::draw::wide;
+use dictapet_rust::Language;
 use std::{fs, io, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -137,6 +138,8 @@ pub struct Prefs {
     pub auto: bool,
     pub erase: bool,
     pub autostart: bool,
+    pub translation: bool,
+    pub language: Language,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -146,6 +149,8 @@ impl Default for Prefs {
             auto: false,
             erase: true,
             autostart: false,
+            translation: false,
+            language: Language::default(),
         }
     }
 }
@@ -155,9 +160,14 @@ impl Prefs {
             | (self.pin as u32) << 2
             | (self.auto as u32) << 3
             | (self.erase as u32) << 4
+            | (self.translation as u32) << 5
+            | self.language.index() << 6
     }
     fn decode(bits: u32) -> Self {
-        if bits > 31 || bits & 3 == 3 {
+        let Some(language) = Language::from_index(bits >> 6) else {
+            return Self::default();
+        };
+        if bits & 3 == 3 {
             return Self::default();
         }
         Self {
@@ -166,6 +176,8 @@ impl Prefs {
             auto: bits & 8 != 0,
             erase: bits & 16 != 0,
             autostart: false,
+            translation: bits & 32 != 0,
+            language,
         }
     }
     pub fn load() -> Self {
@@ -446,7 +458,20 @@ fn renamed_settings_only_fall_back_when_missing() {
 fn preferences_round_trip() {
     for b in 0..32 {
         if b & 3 != 3 {
-            assert_eq!(Prefs::decode(b).bits(), b)
+            let old = Prefs::decode(b);
+            assert_eq!(old.bits(), b);
+            assert!(!old.translation);
+            assert_eq!(old.language.name(), "英语");
+            for language in Language::all() {
+                for translation in [false, true] {
+                    let prefs = Prefs {
+                        language,
+                        translation,
+                        ..old
+                    };
+                    assert_eq!(Prefs::decode(prefs.bits()), prefs);
+                }
+            }
         }
     }
     assert!(!Prefs::decode(0xffff).auto);

@@ -302,8 +302,23 @@ impl Bubble {
         if self.below { Self::TAIL } else { 0 }
     }
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct TranslationView {
+    pub language: dictapet_rust::Language,
+    pub has_output: bool,
+    pub show_output: bool,
+    pub busy: bool,
+    pub warning: Option<&'static str>,
+}
+
 impl Layout {
-    pub fn bubble(k: f32, hover: Option<Action>, b: Bubble, state: Feedback) -> Option<Self> {
+    pub fn bubble(
+        k: f32,
+        hover: Option<Action>,
+        b: Bubble,
+        state: Feedback,
+        translation: Option<TranslationView>,
+    ) -> Option<Self> {
         let mut ui = Self {
             paint: Canvas::new(b.width, b.height(), k)?,
             buttons: vec![],
@@ -311,6 +326,7 @@ impl Layout {
         };
         let c = &mut ui.paint;
         let err = state.error();
+        let translation = translation.filter(|_| !err);
         let w = b.width;
         let y = b.top();
         let footer = y + 102 + b.editor_height;
@@ -321,38 +337,85 @@ impl Layout {
         };
         // The window region clips the white background to the body and pointer.
         c.img.fill(color(WHITE));
-        c.rect([18, y + 13, 26, 26], 13, tint);
-        if err {
-            warning(c, 31, y + 26, accent)
+        if let Some(t) = translation.filter(|t| t.has_output) {
+            c.rect([16, y + 10, 116, 32], 10, 0xeff3fc);
+            for (id, title, x, active) in [
+                (Original, "原文", 18, !t.show_output),
+                (Translated, "译文", 75, t.show_output),
+            ] {
+                let rect = [x, y + 12, 55, 28];
+                ui.buttons.push(Button(id, rect, title));
+                if active {
+                    c.rect(rect, 8, WHITE);
+                }
+                c.label(
+                    rect,
+                    title,
+                    14,
+                    true,
+                    if active || hover == Some(id) {
+                        ACCENT
+                    } else {
+                        SECONDARY
+                    },
+                    true,
+                );
+            }
         } else {
-            checkmark(c, 31, y + 26, accent)
-        }
-        c.left(
-            [53, y + 26, w - 112],
+            c.rect([18, y + 13, 26, 26], 13, tint);
             if err {
-                "暂时无法识别"
+                warning(c, 31, y + 26, accent)
             } else {
-                "识别结果"
-            },
-            17,
-            true,
-            INK,
-        );
+                checkmark(c, 31, y + 26, accent)
+            }
+            c.left(
+                [53, y + 26, w - 112],
+                if err {
+                    "暂时无法识别"
+                } else {
+                    "识别结果"
+                },
+                17,
+                true,
+                INK,
+            );
+        }
         c.rect([16, y + 49, w - 32, b.editor_height + 24], 13, edge);
         c.rect([17, y + 50, w - 34, b.editor_height + 22], 12, WHITE);
         let (info, ink) = state.hint();
-        c.left(
-            [21, footer, if err { w - 42 } else { w - 154 }],
-            info,
-            13,
-            false,
-            ink,
-        );
+        if let Some(t) = translation {
+            let (msg, color) = if let Some(message) = t.warning {
+                (message, WARN)
+            } else if t.busy {
+                ("正在翻译…", BLUE)
+            } else {
+                match state {
+                    Feedback::Ready if t.show_output => ("可编辑译文", TEAL),
+                    Feedback::Ready => ("可先校对原文", SECONDARY),
+                    Feedback::Edited => ("已编辑", BLUE),
+                    Feedback::Empty => ("内容为空", WARN),
+                    Feedback::Demo => ("演示模式未复制", SECONDARY),
+                    Feedback::Automatic => ("已自动复制", TEAL),
+                    _ => (info, ink),
+                }
+            };
+            c.left([143, y + 26, w - 194], msg, 13, false, color);
+        } else {
+            c.left(
+                [21, footer, if err { w - 42 } else { w - 154 }],
+                info,
+                13,
+                false,
+                ink,
+            );
+        }
         if !err {
             let done = matches!(state, Feedback::Automatic | Feedback::Copied);
             let hot = hover == Some(Copy);
-            let x = w - 127;
-            let rect = [x, footer - 17, 110, 34];
+            let compact = translation.is_some() && w < 350;
+            let width = if compact { 78 } else { 110 };
+            let x = w - 17 - width;
+            let rect = [x, footer - 17, width, 34];
             let (a, z, label) = match (done, hot) {
                 (true, true) => (0x007267, 0x006352, "已复制"),
                 (true, false) => (0x00897d, 0x087760, "已复制"),
@@ -360,7 +423,9 @@ impl Layout {
                 (false, false) => (0x3475f8, 0x6449f2, "复制"),
             };
             c.shade(rect, 11, a, z);
-            if done {
+            if compact {
+                c.label(rect, label, 14, true, WHITE, true);
+            } else if done {
                 checkmark(c, x + 24, footer, WHITE)
             } else {
                 c.line(
@@ -386,8 +451,23 @@ impl Layout {
                     1.5,
                 );
             }
-            c.label([x + 37, footer - 17, 56, 34], label, 14, true, WHITE, true);
+            if !compact {
+                c.label([x + 37, footer - 17, 56, 34], label, 14, true, WHITE, true);
+            }
             ui.buttons.push(Button(Copy, rect, label));
+            if let Some(t) = translation {
+                let tw = if compact { 82 } else { 96 };
+                let tx = x - tw - 8;
+                ui.language_button([17, footer - 17, (tx - 25).min(126), 34], t.language);
+                let label = if t.busy {
+                    "翻译中…"
+                } else if t.has_output {
+                    "重新翻译"
+                } else {
+                    "翻译"
+                };
+                ui.button(Translate, [tx, footer - 17, tw, 34], label);
+            }
         }
         ui.icon(Dismiss, [w - 48, y + 9, 34, 34], Icon::Close);
         Some(ui)

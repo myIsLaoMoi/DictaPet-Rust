@@ -9,9 +9,10 @@ use crate::{
     store::{self, CopyRecord, Key, Prefs},
     view::{
         Action::{self, *},
-        Artwork, Auth, Bubble, Button, ENTRY_RECT, Feedback, Layout, Pet, View,
+        Artwork, Auth, Bubble, Button, ENTRY_RECT, Feedback, Layout, Pet, TranslationView, View,
     },
 };
+use dictapet_rust::{Error, Language};
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -532,18 +533,20 @@ struct PetDrag {
     origin: POINT,
     moved: bool,
 }
-type ProbeResult = std::result::Result<(), dictapet_rust::Error>;
-struct Probe {
-    result: Receiver<ProbeResult>,
+struct Request<T> {
+    result: Receiver<std::result::Result<T, Error>>,
     // Dropping the sender cancels the worker when the input or page changes.
     _cancel: tokio::sync::oneshot::Sender<()>,
 }
-impl Probe {
-    fn start(key: String) -> std::io::Result<Self> {
+impl<T: Send + 'static> Request<T> {
+    fn start(
+        name: &str,
+        task: impl Future<Output = std::result::Result<T, Error>> + Send + 'static,
+    ) -> std::io::Result<Self> {
         let (tx, result) = mpsc::channel();
         let (cancel, abort) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
-            .name("dictapet-key-test".into())
+            .name(name.into())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -554,7 +557,7 @@ impl Probe {
                 rt.block_on(async {
                     tokio::select! {biased;
                         _=abort=>{},
-                        reply=dictapet_rust::test_connection(&key)=>{let _=tx.send(reply);}
+                        reply=task=>{let _=tx.send(reply);}
                     }
                 });
             })?;
@@ -564,6 +567,144 @@ impl Probe {
         })
     }
 }
+fn editor_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+#[derive(Default)]
+struct Translation {
+    language: Language,
+    source: String,
+    output: Option<String>,
+    show_output: bool,
+    stale: bool,
+    warning: Option<&'static str>,
+    pending: Option<Request<String>>,
+}
+impl Translation {
+    fn view(&self) -> TranslationView {
+        TranslationView {
+            language: self.language,
+            show_output: self.show_output,
+            has_output: self.output.is_some(),
+            busy: self.pending.is_some(),
+            warning: self
+                .warning
+                .or_else(|| (self.stale && self.pending.is_none()).then_some("译文待更新")),
+        }
+    }
+    fn current(&self) -> &str {
+        if self.show_output {
+            self.output.as_deref().unwrap_or_default()
+        } else {
+            &self.source
+        }
+    }
+    // A queued EDIT notification can also follow a programmatic tab change.
+    fn edit(&mut self, value: String) -> bool {
+        if value == self.current() {
+            return false;
+        }
+        self.pending = None;
+        self.warning = None;
+        if self.show_output {
+            self.output = Some(value);
+        } else {
+            self.source = value;
+            self.stale = self.output.is_some();
+        }
+        true
+    }
+    fn change_language(&mut self, language: Language) {
+        if self.language != language {
+            self.language = language;
+            self.pending = None;
+            self.warning = None;
+            self.stale = self.output.is_some();
+        }
+    }
+    fn start(&mut self, demo: bool) {
+        if self.pending.is_some() {
+            return;
+        }
+        if self.source.trim().is_empty() {
+            self.warning = Some("请先填写原文");
+            return;
+        }
+        let source = self.source.clone();
+        let target = self.language;
+        self.warning = None;
+        let task = async move {
+            if demo {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                return Ok(format!("【离线演示 · {}】\r\n{source}", target.name()));
+            }
+            let (_, key) = store::resolve().map_err(|_| Error::Credential)?;
+            dictapet_rust::translate(&key, &source, target).await
+        };
+        match Request::start("dictapet-translate", task) {
+            Ok(request) => self.pending = Some(request),
+            Err(_) => self.warning = Some("无法启动翻译"),
+        }
+    }
+    fn finish(&mut self, result: std::result::Result<String, Error>) {
+        self.pending = None;
+        match result {
+            Ok(value) => {
+                self.output = Some(editor_text(&value));
+                self.show_output = true;
+                self.stale = false;
+                self.warning = None;
+            }
+            Err(error) => {
+                self.show_output = false;
+                self.warning = Some(match error {
+                    Error::Unauthorized | Error::Credential => "请检查 API Key",
+                    Error::Http(402, _) => "账户余额不足",
+                    Error::Http(429, _) => "请求频繁，请稍候",
+                    Error::Http(403, _) => "无翻译权限",
+                    Error::InvalidResponse(_) => "译文无效，请重试",
+                    _ => "翻译失败，请重试",
+                });
+            }
+        }
+    }
+}
+
+fn choose_language(owner: HWND, current: Language) -> Option<Language> {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        for language in Language::all() {
+            let flags = if language == current {
+                MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            AppendMenuW(
+                menu,
+                flags,
+                language.index() as usize + 1,
+                wide(language.name()).as_ptr(),
+            );
+        }
+        let anchor = window(GetDlgItem(owner, ChooseLanguage as i32));
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            anchor.left,
+            anchor.bottom,
+            0,
+            owner,
+            null(),
+        );
+        DestroyMenu(menu);
+        Language::from_index((id as u32).checked_sub(1)?)
+    }
+}
+
 fn entry_value(raw: &str) -> Result<&str> {
     let key = raw.trim();
     if !raw.is_empty() && dictapet_rust::validate_key(key).is_err() {
@@ -592,7 +733,8 @@ struct App {
     hover: Option<Action>,
     drag: Option<PetDrag>,
     keys: Option<Receiver<Key>>,
-    probe: Option<Probe>,
+    probe: Option<Request<()>>,
+    translation: Option<Translation>,
     job: Option<Job>,
     begin: Option<Instant>,
     processing: bool,
@@ -678,6 +820,7 @@ impl App {
                 drag: None,
                 keys: None,
                 probe: None,
+                translation: None,
                 job: None,
                 begin: None,
                 processing: false,
@@ -709,7 +852,14 @@ impl App {
     }
     fn timer(&self) {
         unsafe {
-            if self.keys.is_some() || self.job.is_some() || self.probe.is_some() {
+            if self.keys.is_some()
+                || self.job.is_some()
+                || self.probe.is_some()
+                || self
+                    .translation
+                    .as_ref()
+                    .is_some_and(|t| t.pending.is_some())
+            {
                 SetTimer(self.home, 1, 100, None);
             } else {
                 KillTimer(self.home, 1);
@@ -745,6 +895,8 @@ impl App {
         Ok(())
     }
     fn dismiss(&mut self) {
+        self.translation = None;
+        self.timer();
         show(self.bubble, false);
         self.end_popup();
         self.placement = None;
@@ -1102,7 +1254,13 @@ impl App {
             }
         }
         if resize || refresh {
-            self.result_view(resize)?;
+            // A one-line translation can add tabs without changing the bubble size.
+            let new_tabs = self
+                .translation
+                .as_ref()
+                .is_some_and(|t| t.output.is_some())
+                && action(self.bubble, Original as usize).is_none();
+            self.result_view(resize || new_tabs)?;
         }
         Ok(())
     }
@@ -1112,7 +1270,14 @@ impl App {
         };
         render(
             self.bubble,
-            Layout::bubble(self.k, self.hover, p.layout, self.feedback).ok_or(FAILURE)?,
+            Layout::bubble(
+                self.k,
+                self.hover,
+                p.layout,
+                self.feedback,
+                self.translation.as_ref().map(Translation::view),
+            )
+            .ok_or(FAILURE)?,
             self.k,
             reset,
         )
@@ -1139,10 +1304,14 @@ impl App {
         unsafe {
             SendMessageW(self.editor, EM_SETREADONLY, self.feedback.error() as _, 0);
         }
-        set_text(
-            self.editor,
-            &msg.replace("\r\n", "\n").replace('\n', "\r\n"),
-        );
+        let source = editor_text(&msg);
+        set_text(self.editor, &source);
+        self.translation =
+            (self.prefs.translation && !self.feedback.error()).then(|| Translation {
+                source,
+                language: self.prefs.language,
+                ..Default::default()
+            });
         unsafe {
             SendMessageW(self.editor, EM_SETSEL, 0, 0);
         }
@@ -1181,7 +1350,41 @@ impl App {
         }
         self.paint_pet()
     }
+    fn show_translation_tab(&mut self) -> Result<()> {
+        let Some(t) = &self.translation else {
+            return Ok(());
+        };
+        self.timer();
+        if text(self.editor) != t.current() {
+            set_text(self.editor, t.current());
+            unsafe {
+                SendMessageW(self.editor, EM_SETSEL, 0, 0);
+            }
+        }
+        self.feedback = Feedback::Ready;
+        self.position_result(true)
+    }
     fn tick(&mut self) -> Result<()> {
+        if let Some(t) = &mut self.translation
+            && let Some(request) = &t.pending
+        {
+            let result = match request.result.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(TryRecvError::Disconnected) => Some(Err(Error::Cancelled)),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(reply) = result {
+                // A native edit can arrive before its posted EDITOR_CHANGED.
+                if t.edit(text(self.editor)) {
+                    self.feedback = Feedback::Edited;
+                    self.timer();
+                    self.position_result(true)?;
+                } else {
+                    t.finish(reply);
+                    self.show_translation_tab()?;
+                }
+            }
+        }
         if let Some(probe) = &self.probe {
             let done = match probe.result.try_recv() {
                 Ok(result) => Some(result),
@@ -1312,9 +1515,12 @@ impl App {
                 }
             })
         };
-        self.v.notice = match key
-            .and_then(|key| Probe::start(key).map_err(|_| "无法启动连接测试，请稍后重试。"))
-        {
+        self.v.notice = match key.and_then(|key| {
+            Request::start("dictapet-key-test", async move {
+                dictapet_rust::test_connection(&key).await
+            })
+            .map_err(|_| "无法启动连接测试，请稍后重试。")
+        }) {
             Ok(probe) => {
                 self.probe = Some(probe);
                 self.v.testing = true;
@@ -1328,7 +1534,9 @@ impl App {
     fn save(&mut self) -> Result<()> {
         self.v.good = false;
         if self.demo {
-            self.v.notice = "离线演示未写入设置。".into();
+            self.prefs.translation = self.v.draft.translation;
+            self.prefs.language = self.v.draft.language;
+            self.v.notice = "翻译选项仅本次演示有效，未写入设置。".into();
             return self.refresh(false);
         }
         self.stop_probe();
@@ -1495,6 +1703,33 @@ impl App {
             Autostart => self.v.draft.autostart ^= true,
             Auto => self.v.draft.auto ^= true,
             Erase => self.v.draft.erase ^= true,
+            EnableTranslation => self.v.draft.translation ^= true,
+            ChooseLanguage if self.v.settings => {
+                if let Some(language) = choose_language(self.home, self.v.draft.language) {
+                    self.v.draft.language = language;
+                }
+            }
+            ChooseLanguage | Translate | Original | Translated => {
+                let Some(t) = &mut self.translation else {
+                    return Ok(());
+                };
+                t.edit(text(self.editor));
+                match id {
+                    ChooseLanguage => {
+                        if let Some(language) = choose_language(self.bubble, t.language) {
+                            t.change_language(language);
+                        }
+                    }
+                    Translate => t.start(self.demo),
+                    Original | Translated if t.output.is_some() => {
+                        t.show_output = id == Translated;
+                        return self.show_translation_tab();
+                    }
+                    _ => return Ok(()),
+                }
+                self.timer();
+                return self.result_view(false);
+            }
             Save => return self.save(),
             Test => return self.test_key(),
             Dismiss => {
@@ -1521,13 +1756,13 @@ impl App {
             }
         }
         self.v.notice.clear();
-        if matches!(id, Pin | Autostart | Auto | Erase) {
+        if matches!(id, Pin | Autostart | Auto | Erase | EnableTranslation) {
             // The visual transition must never reschedule the audio or connection poll.
             if unsafe { SetTimer(self.home, SWITCH_TIMER, 16, None) } != 0 {
                 self.v.slide = Some((id, Instant::now()));
             }
         }
-        self.refresh(false)
+        self.refresh(id == EnableTranslation)
     }
     fn menu(&mut self) -> Result<()> {
         unsafe {
@@ -1703,13 +1938,24 @@ impl App {
                 EDITOR_CHANGED
                     if h == self.bubble && self.placement.is_some() && !self.feedback.error() =>
                 {
+                    let mut status_changed = false;
+                    if let Some(t) = &mut self.translation {
+                        let before = t.view();
+                        if !t.edit(text(self.editor)) {
+                            return Ok(true);
+                        }
+                        status_changed = before != t.view();
+                        if before.busy {
+                            self.timer();
+                        }
+                    }
                     let prior = self.feedback;
                     self.feedback = if GetWindowTextLengthW(self.editor) == 0 {
                         Feedback::Empty
                     } else {
                         Feedback::Edited
                     };
-                    self.position_result(prior != self.feedback)?;
+                    self.position_result(prior != self.feedback || status_changed)?;
                 }
                 ENTRY_FOCUS if h == self.home && self.v.settings => {
                     self.v.focused = GetFocus() == self.entry;
@@ -1742,7 +1988,12 @@ impl App {
                 }
                 WAKE => {
                     self.autostart = false;
-                    if self.job.is_some() {
+                    if self.job.is_some()
+                        || self
+                            .translation
+                            .as_ref()
+                            .is_some_and(|t| t.pending.is_some())
+                    {
                         SetForegroundWindow(self.pet);
                     } else if IsWindowVisible(self.home) != 0 {
                         ShowWindow(self.home, SW_RESTORE);
@@ -1945,6 +2196,99 @@ pub fn run(demo: bool, autostart_requested: bool) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn translation_uses_corrected_source_and_preserves_both_edits() {
+        let mut t = Translation::default();
+        t.start(true);
+        assert!(t.warning.is_some() && t.pending.is_none());
+        t.edit("下午两点".into());
+        t.edit("下午三点".into());
+        assert!(t.pending.is_none());
+        t.start(true);
+        let reply = t
+            .pending
+            .as_ref()
+            .unwrap()
+            .result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        t.finish(reply);
+        assert_eq!(t.current(), "【离线演示 · 英语】\r\n下午三点");
+        t.edit("3 PM".into());
+        t.show_output = false;
+        assert_eq!(t.current(), "下午三点");
+        t.edit("明天下午三点".into());
+        assert!(t.stale);
+        t.show_output = true;
+        assert_eq!(t.current(), "3 PM");
+        t.finish(Err(Error::Unauthorized));
+        assert_eq!(t.current(), "明天下午三点");
+        assert_eq!(t.output.as_deref(), Some("3 PM"));
+        assert!(t.view().warning.is_some());
+        t.finish(Ok("Tomorrow\nat 3 PM".into()));
+        assert_eq!(t.current(), "Tomorrow\r\nat 3 PM");
+        assert!(t.view().warning.is_none());
+    }
+    #[test]
+    fn edits_and_language_changes_discard_inflight_requests() {
+        let mut t = Translation::default();
+        t.edit("原文".into());
+        let (tx, result) = mpsc::channel();
+        let (_cancel, _abort) = tokio::sync::oneshot::channel();
+        t.pending = Some(Request { result, _cancel });
+        t.start(true);
+        tx.send(Ok("first".into())).unwrap(); // Duplicate click kept the same receiver.
+        t.edit("修改".into());
+        assert!(tx.send(Ok("late".into())).is_err());
+        assert!(t.pending.is_none() && t.output.is_none());
+        t.start(true);
+        assert!(t.view().busy);
+        t.change_language(Language::from_index(3).unwrap());
+        assert!(!t.view().busy);
+        assert_eq!(t.current(), "修改");
+    }
+    #[test]
+    fn translation_controls_fit_the_bubble() {
+        for width in [300, 349, 350, 438] {
+            for has_output in [false, true] {
+                let panel = TranslationView {
+                    language: Language::from_index(7).unwrap(),
+                    has_output,
+                    show_output: has_output,
+                    ..Default::default()
+                };
+                let b = Bubble {
+                    width,
+                    editor_height: 48,
+                    below: false,
+                };
+                for state in [Feedback::Ready, Feedback::Error] {
+                    let ui = Layout::bubble(1., None, b, state, Some(panel)).unwrap();
+                    let has = |id| ui.buttons.iter().any(|btn| btn.0 == id);
+                    for id in [Translate, ChooseLanguage, Copy] {
+                        assert_eq!(has(id), !state.error());
+                    }
+                    for id in [Original, Translated] {
+                        assert_eq!(has(id), !state.error() && has_output);
+                    }
+                    let mut rects = vec![b.editor()];
+                    for Button(_, [x, y, w, h], _) in ui.buttons {
+                        assert!(x >= 0 && y >= 0 && x + w <= width && y + h <= b.height());
+                        for [a, c, d, e] in &rects {
+                            assert!(x + w <= *a || a + d <= x || y + h <= *c || c + e <= y);
+                        }
+                        rects.push([x, y, w, h]);
+                    }
+                    if !state.error() && (width == 300 || width == 438) {
+                        ui.paint
+                            .finish()
+                            .unwrap()
+                            .export(&format!("target/translate-{width}-{has_output}.png"));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn result_tracks_pet_at_screen_edges() {
         for k in [0.5, 1., 1.25, 1.5, 2., 3.] {
             let area = RECT {
@@ -2033,7 +2377,7 @@ mod tests {
                         below,
                     };
                     let [_, top, _, h] = b.editor();
-                    let ui = Layout::bubble(1., None, b, feedback).unwrap();
+                    let ui = Layout::bubble(1., None, b, feedback, None).unwrap();
                     let copy = ui.buttons.iter().find(|btn| btn.0 == Copy);
                     assert_eq!(copy.is_none(), feedback.error());
                     if let Some(Button(_, [_, y, _, _], name)) = copy {
@@ -2287,7 +2631,7 @@ mod tests {
             x + w <= a || a + c <= x || y + h <= b || b + d <= y
         }
         let portrait = image(include_bytes!("../assets/portrait.png")).unwrap();
-        for settings in [false, true] {
+        for (settings, translation) in [(false, false), (true, false), (true, true)] {
             let background = if settings {
                 include_bytes!("../assets/settings.png").as_slice()
             } else {
@@ -2297,6 +2641,10 @@ mod tests {
                 settings,
                 key: Key::Env,
                 focused: settings,
+                draft: Prefs {
+                    translation,
+                    ..Default::default()
+                },
                 running: !settings,
                 notice: "已沿用当前 Key。偏好已保存。".into(),
                 good: true,
@@ -2312,6 +2660,10 @@ mod tests {
                 );
                 let scale = |rect: Box2| rect.map(|p| px(p, k));
                 let mut rects = vec![];
+                assert_eq!(
+                    layout.buttons.iter().any(|btn| btn.0 == ChooseLanguage),
+                    translation
+                );
                 if settings {
                     rects.push(scale(ENTRY_RECT))
                 }
@@ -2334,10 +2686,13 @@ mod tests {
                     rects.push(rect);
                 }
                 let frame = layout.paint.finish().unwrap();
-                if settings && k == 1.25 {
+                if translation && k == 1. {
+                    frame.export("target/translation-settings.png")
+                }
+                if settings && !translation && k == 1.25 {
                     frame.export("target/settings-125.png")
                 }
-                if settings && k == 1. {
+                if settings && !translation && k == 1. {
                     frame.export("target/settings-saved.png")
                 }
             }
