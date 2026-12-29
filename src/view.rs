@@ -545,12 +545,8 @@ impl Layout {
             },
             SettingRow {
                 id: EnableTranslation,
-                title: "启用翻译",
-                hint: if v.draft.translation {
-                    "默认翻译语言"
-                } else {
-                    "校对原文后，手动点击翻译"
-                },
+                title: "识别后显示翻译",
+                hint: "右键翻译始终可用　默认语言",
                 value: v.level(EnableTranslation, v.draft.translation),
                 icon: SettingIcon::Translation,
             },
@@ -567,7 +563,7 @@ impl Layout {
                 1.,
             );
             self.toggle(row, y, row_height);
-            if row.id == EnableTranslation && v.draft.translation {
+            if row.id == EnableTranslation {
                 self.language_button([504, y - 13, 122, 26], v.draft.language);
             }
         }

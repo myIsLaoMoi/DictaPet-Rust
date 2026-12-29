@@ -200,6 +200,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
+name = "dictapet-rust"
+version = "0.11.0"
+dependencies = [
+ "cpal",
+ "reqwest",
+ "serde_json",
+ "tauri-winres",
+ "tiny-skia",
+ "tokio",
+ "windows-sys 0.61.2",
+ "winreg",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1576,20 +1590,6 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "dictapet-rust"
-version = "0.10.0"
-dependencies = [
- "cpal",
- "reqwest",
- "serde_json",
- "tauri-winres",
- "tiny-skia",
- "tokio",
- "windows-sys 0.61.2",
- "winreg",
-]
 
 [[package]]
 name = "vswhom"

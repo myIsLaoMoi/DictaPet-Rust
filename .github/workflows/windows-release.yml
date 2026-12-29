@@ -72,7 +72,12 @@ jobs:
         run: |
           $notes = @'
           Windows x64 单文件版。下载 DictaPet.exe 即可运行，无需安装 Rust 或 Python。
-          语音识别需配置自己的 DeepSeek API Key，录音结束后会发送给 DeepSeek 转写，可能产生费用。
+
+          - 右键点击桌宠，选择“文字翻译”，直接输入或粘贴文字。按 Ctrl+Enter 或点击“翻译”即可翻译，无需录音。
+          - 左键点击桌宠开始或结束录音。设置中的“识别后显示翻译”只控制识别气泡里的翻译按钮。
+
+          语音识别和文字翻译共用你配置的 DeepSeek API Key，可能产生费用。录音结束后会将音频发送给 DeepSeek，手动翻译时只发送原文。
+
           DictaPet.exe.sha256 用于校验下载文件。
           '@
           gh release create "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "DictaPet $env:RELEASE_TAG · Windows x64" --notes "$notes" target/release/DictaPet.exe target/release/DictaPet.exe.sha256

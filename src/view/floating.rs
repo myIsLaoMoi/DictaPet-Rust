@@ -11,6 +11,7 @@ pub enum Pet {
     Opening,
     Recording,
     Processing,
+    TextTranslation,
     Complete,
     Retry,
     CheckKey,
@@ -181,6 +182,7 @@ impl Pet {
                 if demo { "演示中" } else { "录音中" },
             ),
             Self::Processing => (124, 0x6650e9, 0x8a3ed5, "正在识别"),
+            Self::TextTranslation => (112, 0x3475f8, 0x6449f2, "文字翻译"),
             Self::Complete => (112, 0x00867d, 0x087965, "识别完成"),
             Self::Retry => (112, 0xc75a26, 0xbc421f, "点击重试"),
             Self::CheckKey => (112, 0xc75a26, 0xbc421f, "检查密钥"),
@@ -238,6 +240,9 @@ impl Pet {
                 }
             }
             Self::Complete => checkmark(&mut c, a, y, WHITE),
+            Self::TextTranslation => {
+                setting_icon(&mut c, SettingIcon::Translation, a, y, WHITE);
+            }
             Self::CheckKey | Self::Retry => warning(&mut c, a, y, WHITE),
         }
         c.label([x + 29, y - 15, w - 39, 30], label, 14, true, WHITE, true);
@@ -309,6 +314,7 @@ pub struct TranslationView {
     pub show_output: bool,
     pub busy: bool,
     pub warning: Option<&'static str>,
+    pub standalone: bool,
 }
 
 impl Layout {
@@ -327,11 +333,14 @@ impl Layout {
         let c = &mut ui.paint;
         let err = state.error();
         let translation = translation.filter(|_| !err);
+        let standalone = translation.is_some_and(|t| t.standalone);
         let w = b.width;
         let y = b.top();
         let footer = y + 102 + b.editor_height;
         let (accent, tint, edge) = if err {
             (0xc45a26, 0xfff0e6, 0xf9dfcb)
+        } else if standalone {
+            (ACCENT, 0xeff3ff, 0xd9e4fc)
         } else {
             (TEAL, 0xe0f8f1, 0xd9e4fc)
         };
@@ -365,6 +374,8 @@ impl Layout {
             c.rect([18, y + 13, 26, 26], 13, tint);
             if err {
                 warning(c, 31, y + 26, accent)
+            } else if standalone {
+                setting_icon(c, SettingIcon::Translation, 31, y + 26, accent)
             } else {
                 checkmark(c, 31, y + 26, accent)
             }
@@ -372,6 +383,8 @@ impl Layout {
                 [53, y + 26, w - 112],
                 if err {
                     "暂时无法识别"
+                } else if standalone {
+                    "文字翻译"
                 } else {
                     "识别结果"
                 },
@@ -391,6 +404,10 @@ impl Layout {
             } else {
                 match state {
                     Feedback::Ready if t.show_output => ("可编辑译文", TEAL),
+                    Feedback::Ready | Feedback::Empty if standalone && !t.has_output => {
+                        ("请输入或粘贴原文", SECONDARY)
+                    }
+                    Feedback::Edited if standalone && !t.has_output => ("Ctrl+Enter 翻译", BLUE),
                     Feedback::Ready => ("可先校对原文", SECONDARY),
                     Feedback::Edited => ("已编辑", BLUE),
                     Feedback::Empty => ("内容为空", WARN),

@@ -580,8 +580,22 @@ struct Translation {
     stale: bool,
     warning: Option<&'static str>,
     pending: Option<Request<String>>,
+    standalone: bool,
 }
 impl Translation {
+    // A missing source starts a blank text session, independent of speech preferences.
+    fn for_bubble(prefs: &Prefs, recognized: Option<String>) -> Option<Self> {
+        let standalone = recognized.is_none();
+        (standalone || prefs.translation).then(|| Self {
+            source: recognized.unwrap_or_default(),
+            language: prefs.language,
+            standalone,
+            ..Default::default()
+        })
+    }
+    fn should_resume(&self) -> bool {
+        self.standalone || self.pending.is_some() || self.output.is_some()
+    }
     fn view(&self) -> TranslationView {
         TranslationView {
             language: self.language,
@@ -591,6 +605,7 @@ impl Translation {
             warning: self
                 .warning
                 .or_else(|| (self.stale && self.pending.is_none()).then_some("译文待更新")),
+            standalone: self.standalone,
         }
     }
     fn current(&self) -> &str {
@@ -1104,6 +1119,8 @@ impl App {
             Pet::Recording
         } else if self.job.is_some() {
             Pet::Opening
+        } else if self.is_standalone() {
+            Pet::TextTranslation
         } else if self.placement.is_some() {
             self.feedback.pet()
         } else {
@@ -1301,24 +1318,37 @@ impl App {
                 self.feedback = Feedback::Failed;
             }
         }
+        self.open_bubble(Some(editor_text(&msg)))
+    }
+    fn is_standalone(&self) -> bool {
+        self.translation.as_ref().is_some_and(|t| t.standalone)
+    }
+    fn open_bubble(&mut self, recognized: Option<String>) -> Result<()> {
+        let standalone = recognized.is_none();
+        set_text(
+            self.bubble,
+            if standalone {
+                "DictaPet · 文字翻译"
+            } else {
+                "DictaPet · 识别结果"
+            },
+        );
         unsafe {
             SendMessageW(self.editor, EM_SETREADONLY, self.feedback.error() as _, 0);
         }
-        let source = editor_text(&msg);
-        set_text(self.editor, &source);
-        self.translation =
-            (self.prefs.translation && !self.feedback.error()).then(|| Translation {
-                source,
-                language: self.prefs.language,
-                ..Default::default()
-            });
+        set_text(self.editor, recognized.as_deref().unwrap_or_default());
+        self.translation = if self.feedback.error() {
+            None
+        } else {
+            Translation::for_bubble(&self.prefs, recognized)
+        };
         unsafe {
             SendMessageW(self.editor, EM_SETSEL, 0, 0);
         }
         self.hover = None;
         self.position_result(true)?;
         if let Some(motion) = &mut self.motion {
-            motion.result(Instant::now(), !self.feedback.error());
+            motion.result(Instant::now(), !standalone && !self.feedback.error());
         }
         self.paint_pet()?;
         show(self.editor, true);
@@ -1349,6 +1379,25 @@ impl App {
             self.timer();
         }
         self.paint_pet()
+    }
+    fn standalone_translation(&mut self) -> Result<()> {
+        if self.job.is_some() || self.processing {
+            return Ok(());
+        }
+        if !self
+            .translation
+            .as_ref()
+            .is_some_and(Translation::should_resume)
+        {
+            self.dismiss();
+            self.feedback = Feedback::Ready;
+            self.open_bubble(None)?;
+        }
+        unsafe {
+            SetForegroundWindow(self.bubble);
+            SetFocus(self.editor);
+        }
+        Ok(())
     }
     fn show_translation_tab(&mut self) -> Result<()> {
         let Some(t) = &self.translation else {
@@ -1762,7 +1811,7 @@ impl App {
                 self.v.slide = Some((id, Instant::now()));
             }
         }
-        self.refresh(id == EnableTranslation)
+        self.refresh(false)
     }
     fn menu(&mut self) -> Result<()> {
         unsafe {
@@ -1771,11 +1820,20 @@ impl App {
             if m.is_null() {
                 return Ok(());
             }
+            let busy = self.job.is_some() || self.processing;
             for (id, s) in [
+                (
+                    5,
+                    if busy {
+                        "文字翻译（任务中不可用）"
+                    } else {
+                        "文字翻译"
+                    },
+                ),
                 (1, "打开启动台"),
                 (
                     2,
-                    if self.job.is_some() {
+                    if busy {
                         "设置（任务中不可用）"
                     } else {
                         "设置…"
@@ -1784,12 +1842,12 @@ impl App {
                 (3, "收起桌宠"),
                 (4, "退出 DictaPet"),
             ] {
-                if id == 4 {
+                if id == 1 || id == 4 {
                     AppendMenuW(m, MF_SEPARATOR, 0, null());
                 }
                 AppendMenuW(
                     m,
-                    if id == 2 && self.job.is_some() {
+                    if matches!(id, 2 | 5) && busy {
                         MF_GRAYED
                     } else {
                         MF_STRING
@@ -1810,6 +1868,7 @@ impl App {
             );
             DestroyMenu(m);
             match id {
+                5 => self.standalone_translation(),
                 1 => self.launcher(false),
                 2 => self.launcher(true),
                 3 => self.do_action(Hide),
@@ -2065,6 +2124,14 @@ impl App {
                         } else if root == self.home && self.v.settings {
                             self.do_action(Back)?
                         }
+                    } else if key == VK_RETURN
+                        && h == self.editor
+                        && self.translation.is_some()
+                        && GetKeyState(VK_CONTROL as i32) < 0
+                    {
+                        if m.lParam & (1 << 30) == 0 {
+                            self.do_action(Translate)?;
+                        }
                     } else if key == VK_RETURN && h != self.editor {
                         if m.lParam & (1 << 30) == 0 {
                             if h == self.entry {
@@ -2196,6 +2263,49 @@ pub fn run(demo: bool, autostart_requested: bool) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn standalone_translation_uses_saved_language_even_with_speech_translation_off() {
+        let mut prefs = Prefs {
+            language: Language::from_index(3).unwrap(),
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            prefs.translation = enabled;
+            let speech = Translation::for_bubble(&prefs, Some("识别内容".into()));
+            assert_eq!(speech.is_some(), enabled);
+            if let Some(t) = speech {
+                assert!(!t.view().standalone);
+                assert_eq!(t.current(), "识别内容");
+            }
+            let mut t = Translation::for_bubble(&prefs, None).unwrap();
+            assert!(t.view().standalone && t.should_resume());
+            assert_eq!(t.current(), "");
+            assert_eq!(t.language, prefs.language);
+            assert!(!t.view().busy && !t.view().has_output);
+            t.start(true);
+            assert_eq!(t.warning, Some("请先填写原文"));
+            assert!(t.pending.is_none());
+            t.edit("请稍等".into());
+            assert!(t.should_resume() && t.warning.is_none());
+            t.finish(Ok("少々お待ちください".into()));
+            assert!(t.view().standalone && t.view().show_output && t.should_resume());
+            assert_eq!(t.source, "请稍等");
+        }
+    }
+    #[test]
+    fn opening_text_translation_preserves_ongoing_or_completed_translations() {
+        let mut t = Translation {
+            source: "原文".into(),
+            ..Default::default()
+        };
+        assert!(!t.should_resume());
+        t.start(true);
+        assert!(t.should_resume());
+        t.finish(Ok("Translation".into()));
+        t.show_output = false;
+        t.edit("新原文".into());
+        assert!(t.should_resume());
+    }
+    #[test]
     fn translation_uses_corrected_source_and_preserves_both_edits() {
         let mut t = Translation::default();
         t.start(true);
@@ -2249,9 +2359,12 @@ mod tests {
     #[test]
     fn translation_controls_fit_the_bubble() {
         for width in [300, 349, 350, 438] {
-            for has_output in [false, true] {
+            for (standalone, has_output) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
                 let panel = TranslationView {
                     language: Language::from_index(7).unwrap(),
+                    standalone,
                     has_output,
                     show_output: has_output,
                     ..Default::default()
@@ -2279,10 +2392,15 @@ mod tests {
                         rects.push([x, y, w, h]);
                     }
                     if !state.error() && (width == 300 || width == 438) {
+                        let mode = if standalone {
+                            "standalone"
+                        } else {
+                            "translate"
+                        };
                         ui.paint
                             .finish()
                             .unwrap()
-                            .export(&format!("target/translate-{width}-{has_output}.png"));
+                            .export(&format!("target/{mode}-{width}-{has_output}.png"));
                     }
                 }
             }
@@ -2506,6 +2624,7 @@ mod tests {
                 Pet::Opening,
                 Pet::Recording,
                 Pet::Processing,
+                Pet::TextTranslation,
                 Pet::Complete,
                 Pet::Retry,
                 Pet::CheckKey,
@@ -2568,6 +2687,7 @@ mod tests {
                 Pet::Opening,
                 Pet::Recording,
                 Pet::Processing,
+                Pet::TextTranslation,
                 Pet::Complete,
                 Pet::Retry,
                 Pet::CheckKey,
@@ -2662,7 +2782,7 @@ mod tests {
                 let mut rects = vec![];
                 assert_eq!(
                     layout.buttons.iter().any(|btn| btn.0 == ChooseLanguage),
-                    translation
+                    settings
                 );
                 if settings {
                     rects.push(scale(ENTRY_RECT))
