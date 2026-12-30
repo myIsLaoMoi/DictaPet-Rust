@@ -1,6 +1,7 @@
 //! Robust audio, recognition, persistence, and window primitives for DictaPet.
 #![deny(unsafe_op_in_unsafe_fn)]
 use std::f64::consts::PI;
+pub mod ocr;
 pub const MAX_RECORDING_SECONDS: f64 = 118.0;
 pub const TARGET_RATE: u32 = 16_000;
 pub const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
@@ -18,6 +19,7 @@ pub enum Error {
     Storage(String),
     Cancelled,
     InvalidResponse(String),
+    Ocr(&'static str),
 }
 pub fn validate_capture(pcm: &[i16], rate: u32) -> Result<(), Error> {
     if !(8_000..=192_000).contains(&rate) || pcm.len() < rate as usize / 4 {
@@ -132,6 +134,7 @@ impl Error {
     pub fn user_message(&self) -> &str {
         match self {
             Self::Network(s) | Self::Http(_, s) | Self::InvalidResponse(s) => s,
+            Self::Ocr(s) => s,
             Self::Unauthorized => "认证失败（HTTP 401），请检查或更换 DeepSeek API Key。",
             Self::Credential => "请在设置中填写有效的 DeepSeek API Key。",
             _ => "音频处理失败，请重新录音。",
@@ -165,22 +168,28 @@ fn check_status(code: u16) -> Result<(), Error> {
     };
     Err(Error::Http(code, msg))
 }
-async fn send(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Error> {
-    let mut response = request.send().await.map_err(|e| {
+async fn request_response(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Error> {
+    request.send().await.map_err(|e| {
         if e.is_timeout() {
             Error::Network("连接 DeepSeek 超时，请检查网络后重试。".into())
         } else {
             Error::Network("无法连接 DeepSeek，请检查网络后重试。".into())
         }
-    })?;
+    })
+}
+async fn send(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Error> {
+    let response = request_response(request).await?;
     check_status(response.status().as_u16())?;
+    read_body(response, 2 * 1024 * 1024).await
+}
+async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| Error::Network("无法读取 DeepSeek 响应，请检查网络。".into()))?
     {
-        if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+        if bytes.len() + chunk.len() > limit {
             return Err(Error::InvalidResponse("DeepSeek 响应超过大小限制。".into()));
         }
         bytes.extend_from_slice(&chunk);

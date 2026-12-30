@@ -100,6 +100,95 @@ impl Surface {
             })
         }
     }
+    pub fn desktop(x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
+        let image = Self::new(w, h)?;
+        unsafe {
+            let screen = GetDC(null_mut());
+            if screen.is_null() {
+                return None;
+            }
+            let ok = BitBlt(image.dc, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+            ReleaseDC(null_mut(), screen);
+            if ok == 0 || GdiFlush() == 0 {
+                return None;
+            }
+        }
+        Some(image)
+    }
+    pub fn dimmed(&self) -> Option<Self> {
+        let dim = Self::new(self.w, self.h)?;
+        unsafe {
+            if PatBlt(dim.dc, 0, 0, self.w, self.h, BLACKNESS) == 0 {
+                return None;
+            }
+            if AlphaBlend(
+                dim.dc,
+                0,
+                0,
+                self.w,
+                self.h,
+                self.dc,
+                0,
+                0,
+                self.w,
+                self.h,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as _,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 140,
+                    AlphaFormat: 0,
+                },
+            ) == 0
+            {
+                return None;
+            }
+        }
+        Some(dim)
+    }
+    pub fn region(&self, r: RECT) -> Option<Pixmap> {
+        if r.left < 0
+            || r.top < 0
+            || r.right > self.w
+            || r.bottom > self.h
+            || r.right <= r.left
+            || r.bottom <= r.top
+        {
+            return None;
+        }
+        let width = (r.right - r.left) as usize;
+        let mut img = Pixmap::new(width as u32, (r.bottom - r.top) as u32)?;
+        unsafe {
+            GdiFlush();
+            for (y, out) in img.data_mut().chunks_exact_mut(width * 4).enumerate() {
+                let offset = ((y + r.top as usize) * self.w as usize + r.left as usize) * 4;
+                let src = std::slice::from_raw_parts(self.data.add(offset), width * 4);
+                for (dst, bgra) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    dst.copy_from_slice(&[bgra[2], bgra[1], bgra[0], 255]);
+                }
+            }
+        }
+        Some(img)
+    }
+    pub fn reveal(&self, dc: HDC, r: RECT) {
+        unsafe {
+            BitBlt(
+                dc,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                self.dc,
+                r.left,
+                r.top,
+                SRCCOPY,
+            );
+        }
+    }
     pub fn blit(&self, dc: HDC, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
             BitBlt(dc, 0, 0, w, h, self.dc, x, y, SRCCOPY);
@@ -386,4 +475,22 @@ impl Canvas {
         }
         Some(surface)
     }
+}
+
+#[test]
+fn region_is_opaque_and_excludes_outside_pixels() {
+    let mut canvas = Canvas::new(10, 10, 1.).unwrap();
+    canvas.img.fill(color(0xff0000));
+    canvas.rect([2, 3, 4, 5], 0, 0x1256aa);
+    let image = canvas.finish().unwrap();
+    let r = RECT {
+        left: 2,
+        top: 3,
+        right: 6,
+        bottom: 8,
+    };
+    let crop = image.region(r).unwrap();
+    assert_eq!(crop.data(), [0x12, 0x56, 0xaa, 255].repeat(20));
+    assert!(image.region(RECT { top: -1, ..r }).is_none());
+    assert!(image.region(RECT { right: 11, ..r }).is_none());
 }

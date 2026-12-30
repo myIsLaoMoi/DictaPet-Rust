@@ -260,16 +260,17 @@ pub enum Feedback {
     Failed,
     Demo,
     Error,
+    OcrError,
     Rejected,
 }
 impl Feedback {
     pub fn error(self) -> bool {
-        matches!(self, Self::Error | Self::Rejected)
+        matches!(self, Self::Error | Self::OcrError | Self::Rejected)
     }
     pub fn pet(self) -> Pet {
         match self {
             Self::Rejected => Pet::CheckKey,
-            Self::Error => Pet::Retry,
+            Self::Error | Self::OcrError => Pet::Retry,
             _ => Pet::Complete,
         }
     }
@@ -283,6 +284,7 @@ impl Feedback {
             Self::Failed => ("复制失败，请重试", WARN),
             Self::Demo => ("离线演示不会改写剪贴板", SECONDARY),
             Self::Error => ("点击桌宠可重新录音", WARN),
+            Self::OcrError => ("点击桌宠可重新选择识别内容", WARN),
             Self::Rejected => ("点击桌宠打开设置，检查 API Key", WARN),
         }
     }
@@ -293,12 +295,14 @@ pub struct Bubble {
     pub width: i32,
     pub editor_height: i32,
     pub below: bool,
+    pub document: bool,
+    pub truncated: bool,
 }
 impl Bubble {
     pub const TAIL: i32 = 11;
     const FRAME: i32 = 132;
     pub fn height(self) -> i32 {
-        Self::FRAME + self.editor_height + Self::TAIL
+        Self::FRAME + self.editor_height + if self.document { 0 } else { Self::TAIL }
     }
     pub fn editor(self) -> Box2 {
         [29, self.top() + 61, self.width - 58, self.editor_height]
@@ -353,7 +357,7 @@ impl Layout {
                 (Translated, "译文", 75, t.show_output),
             ] {
                 let rect = [x, y + 12, 55, 28];
-                ui.buttons.push(Button(id, rect, title));
+                ui.buttons.push(Button(id, rect, title.into()));
                 if active {
                     c.rect(rect, 8, WHITE);
                 }
@@ -383,6 +387,8 @@ impl Layout {
                 [53, y + 26, w - 112],
                 if err {
                     "暂时无法识别"
+                } else if b.document {
+                    "文件识别"
                 } else if standalone {
                     "文字翻译"
                 } else {
@@ -396,6 +402,12 @@ impl Layout {
         c.rect([16, y + 49, w - 32, b.editor_height + 24], 13, edge);
         c.rect([17, y + 50, w - 34, b.editor_height + 22], 12, WHITE);
         let (info, ink) = state.hint();
+        if b.document {
+            ui.button(Export, [w - 129, y + 10, 111, 32], "导出 TXT");
+        } else {
+            ui.icon(Dismiss, [w - 48, y + 9, 34, 34], Icon::Close);
+        }
+        let c = &mut ui.paint;
         if let Some(t) = translation {
             let (msg, color) = if let Some(message) = t.warning {
                 (message, WARN)
@@ -416,7 +428,13 @@ impl Layout {
                     _ => (info, ink),
                 }
             };
-            c.left([143, y + 26, w - 194], msg, 13, false, color);
+            c.left(
+                [143, y + 26, w - if b.document { 280 } else { 194 }],
+                msg,
+                13,
+                false,
+                color,
+            );
         } else {
             c.left(
                 [21, footer, if err { w - 42 } else { w - 154 }],
@@ -471,7 +489,7 @@ impl Layout {
             if !compact {
                 c.label([x + 37, footer - 17, 56, 34], label, 14, true, WHITE, true);
             }
-            ui.buttons.push(Button(Copy, rect, label));
+            ui.buttons.push(Button(Copy, rect, label.into()));
             if let Some(t) = translation {
                 let tw = if compact { 82 } else { 96 };
                 let tx = x - tw - 8;
@@ -486,7 +504,17 @@ impl Layout {
                 ui.button(Translate, [tx, footer - 17, tw, 34], label);
             }
         }
-        ui.icon(Dismiss, [w - 48, y + 9, 34, 34], Icon::Close);
+        if b.truncated {
+            ui.paint.rect([16, y + 44, w - 32, 16], 5, 0xfff0e6);
+            ui.paint.label(
+                [16, y + 44, w - 32, 16],
+                "部分页面已截断，请缩小选区或拆分文件",
+                12,
+                true,
+                WARN,
+                true,
+            );
+        }
         Some(ui)
     }
 }

@@ -5,6 +5,7 @@ mod dock;
 mod draw;
 mod motion;
 mod session;
+mod snip;
 mod store;
 mod view;
 

@@ -1,6 +1,6 @@
 use crate::{
     draw::*,
-    store::{Key, Prefs},
+    store::{Key, Kind, Prefs, Shortcut},
 };
 use tiny_skia::Pixmap;
 mod floating;
@@ -33,9 +33,15 @@ pub enum Action {
     Translate,
     Original,
     Translated,
+    RecordKey,
+    ClearKey,
+    ShortcutTarget,
+    AutoKind,
+    TranslateKind,
+    Export,
 }
 use Action::*;
-pub struct Button(pub Action, pub Box2, pub &'static str);
+pub struct Button(pub Action, pub Box2, pub String);
 pub struct Layout {
     pub paint: Canvas,
     pub buttons: Vec<Button>,
@@ -56,10 +62,9 @@ enum Icon {
 
 #[derive(Clone, Copy)]
 enum SettingIcon {
-    Translation,
-    Size,
-    Pin,
     Autostart,
+    Translation,
+    Pin,
     Copy,
     Erase,
 }
@@ -95,37 +100,6 @@ fn setting_icon(c: &mut Canvas, kind: SettingIcon, x: i32, y: i32, ink: u32) {
     match kind {
         SettingIcon::Translation => {
             c.left([x - 9, y, 20], "译", 16, true, ink);
-        }
-        SettingIcon::Size => {
-            c.line(
-                &[
-                    (x - 8, y - 5),
-                    (x - 8, y - 9),
-                    (x - 4, y - 9),
-                    (x - 4, y - 7),
-                    (x + 4, y - 7),
-                    (x + 4, y - 9),
-                    (x + 8, y - 9),
-                    (x + 8, y - 5),
-                ],
-                ink,
-                1.8,
-            );
-            c.line(
-                &[
-                    (x - 8, y + 5),
-                    (x - 8, y + 9),
-                    (x - 4, y + 9),
-                    (x - 4, y + 7),
-                    (x + 4, y + 7),
-                    (x + 4, y + 9),
-                    (x + 8, y + 9),
-                    (x + 8, y + 5),
-                ],
-                ink,
-                1.8,
-            );
-            c.rect([x - 3, y - 3, 6, 6], 1, ink);
         }
         SettingIcon::Pin => {
             c.line(&[(x - 5, y - 5), (x + 5, y + 5)], ink, 1.8);
@@ -197,15 +171,17 @@ fn setting_icon(c: &mut Canvas, kind: SettingIcon, x: i32, y: i32, ink: u32) {
 }
 impl Layout {
     fn language_button(&mut self, rect: Box2, language: dictapet_rust::Language) {
+        self.dropdown(ChooseLanguage, rect, language.name());
+    }
+    fn dropdown(&mut self, id: Action, rect: Box2, name: &'static str) {
         let [x, y, w, h] = rect;
-        let hot = self.hover == Some(ChooseLanguage);
+        let hot = self.hover == Some(id);
         let ink = if hot { ACCENT } else { INK };
-        self.buttons
-            .push(Button(ChooseLanguage, rect, language.name()));
+        self.buttons.push(Button(id, rect, name.into()));
         self.paint
             .rect(rect, 9, if hot { 0xe2eaff } else { 0xeff3fc });
         self.paint
-            .label([x + 2, y, w - 22, h], language.name(), 14, true, ink, true);
+            .label([x + 2, y, w - 22, h], name, 14, true, ink, true);
         let (cx, cy) = (x + w - 15, y + h / 2);
         self.paint.line(
             &[(cx - 4, cy - 2), (cx, cy + 2), (cx + 4, cy - 2)],
@@ -213,9 +189,9 @@ impl Layout {
             1.6,
         );
     }
-    fn button(&mut self, id: Action, b: Box2, name: &'static str) {
+    fn button(&mut self, id: Action, b: Box2, name: &str) {
         let hot = self.hover == Some(id);
-        self.buttons.push(Button(id, b, name));
+        self.buttons.push(Button(id, b, name.into()));
         let c = &mut self.paint;
         let [x, y, w, h] = b;
         let cy = y + h / 2;
@@ -282,7 +258,7 @@ impl Layout {
             Icon::Eye { revealed: true } => "隐藏密钥",
             Icon::Eye { revealed: false } => "显示密钥",
         };
-        self.buttons.push(Button(id, b, name));
+        self.buttons.push(Button(id, b, name.into()));
         let [x, y, w, h] = b;
         let (a, d) = (x + w / 2, y + h / 2);
         let c = &mut self.paint;
@@ -329,36 +305,41 @@ impl Layout {
             Icon::Options => sliders(c, a, d, ink),
         }
     }
-    fn toggle(&mut self, row: SettingRow, y: i32, height: i32) {
-        let left = if row.id == EnableTranslation { 644 } else { 49 };
-        self.buttons.push(Button(
-            row.id,
-            [left, y - height / 2, 711 - left, height],
-            row.title,
-        ));
+    fn toggle(&mut self, row: SettingRow, y: i32, x: i32) {
+        self.buttons
+            .push(Button(row.id, [x - 6, y - 15, 56, 30], row.title.into()));
         let c = &mut self.paint;
         let hot = self.hover == Some(row.id);
-        setting_icon(c, row.icon, 61, y, if hot { ACCENT } else { INK });
+        let left = if row.id == Pin {
+            350
+        } else if row.id == Autostart {
+            535
+        } else {
+            61
+        };
+        setting_icon(c, row.icon, left, y, if hot { ACCENT } else { INK });
         c.left(
-            [82, y, 180],
+            [left + 19, y, if left == 61 { 180 } else { 84 }],
             row.title,
-            15,
+            14,
             true,
             if hot { ACCENT } else { INK },
         );
-        c.left([272, y, 382], row.hint, 13, false, SECONDARY);
+        if !row.hint.is_empty() {
+            c.left([264, y, 382], row.hint, 13, false, SECONDARY);
+        }
         let (off, on) = if hot {
             (0xa9badb, 0x344ae1)
         } else {
             (0xc4d0e6, ACCENT)
         };
         c.shade(
-            [667, y - 12, 44, 24],
+            [x, y - 12, 44, 24],
             12,
             mix(off, 0x487ffc, row.value),
             mix(off, on, row.value),
         );
-        let x = 670 + (20. * row.value).round() as i32;
+        let x = x + 3 + (20. * row.value).round() as i32;
         c.rect([x, y - 9, 18, 18], 9, WHITE);
     }
     pub fn launcher(
@@ -411,7 +392,7 @@ impl Layout {
         c.gradient_title([46, 142, 268, 64], "语音小助手", 52, 0x2c78fb, 0x7554f6);
         c.left(
             [48, 238, 340],
-            "点一下说话，再点一下转成文字。",
+            "点击录音，右键可截图、识别文件或翻译。",
             16,
             false,
             0x455d85,
@@ -443,7 +424,7 @@ impl Layout {
             c.line(&[(143, 496), (145, 498), (149, 494)], SECONDARY, 1.6);
             c.label(
                 [160, 478, 466, 36],
-                "录音仅在内存中处理，停止后发送至 DeepSeek 识别。本应用不保存历史记录。",
+                "录音、截图选区或所选文件将发送至 DeepSeek 识别，本应用不保存历史。",
                 13,
                 false,
                 SECONDARY,
@@ -512,89 +493,114 @@ impl Layout {
             );
             c.rect([49, 247, 662, 208], 13, WHITE);
         }
-        const ROWS_TOP: i32 = 294;
-        const ROWS_BOTTOM: i32 = 455;
-        let rows = [
+        let draft = v.draft;
+        for y in [281, 334, 375, 416] {
+            self.paint.line(&[(49, y), (711, y)], 0xdde6f7, 1.);
+        }
+        self.toggle(
             SettingRow {
                 id: Pin,
                 title: "始终置顶",
-                hint: "让桌宠显示在其他窗口上方",
-                value: v.level(Pin, v.draft.pin),
+                hint: "",
+                value: v.level(Pin, draft.pin),
                 icon: SettingIcon::Pin,
             },
+            258,
+            457,
+        );
+        self.toggle(
             SettingRow {
                 id: Autostart,
                 title: "开机自启动",
-                hint: "登录 Windows 后自动唤醒桌宠",
-                value: v.level(Autostart, v.draft.autostart),
+                hint: "",
+                value: v.level(Autostart, draft.autostart),
                 icon: SettingIcon::Autostart,
             },
+            258,
+            667,
+        );
+        self.toggle(
             SettingRow {
                 id: Auto,
                 title: "识别后自动复制",
-                hint: "系统剪贴板可能保留或同步识别内容",
-                value: v.level(Auto, v.draft.auto),
+                hint: "",
+                value: v.level(Auto, draft.auto_copy(v.auto_kind)),
                 icon: SettingIcon::Copy,
             },
+            355,
+            667,
+        );
+        self.toggle(
+            SettingRow {
+                id: EnableTranslation,
+                title: "识别后显示翻译",
+                hint: "",
+                value: v.level(EnableTranslation, draft.shows_translation(v.translate_kind)),
+                icon: SettingIcon::Translation,
+            },
+            395,
+            667,
+        );
+        self.toggle(
             SettingRow {
                 id: Erase,
                 title: "关闭时清理自动复制",
                 hint: "只清理本应用自动复制且未改动的文字",
-                value: v.level(Erase, v.draft.erase),
+                value: v.level(Erase, draft.erase),
                 icon: SettingIcon::Erase,
             },
-            SettingRow {
-                id: EnableTranslation,
-                title: "识别后显示翻译",
-                hint: "右键翻译始终可用　默认语言",
-                value: v.level(EnableTranslation, v.draft.translation),
-                icon: SettingIcon::Translation,
-            },
-        ];
-        let row_height = (ROWS_BOTTOM - ROWS_TOP) / rows.len() as i32;
-        for (i, row) in rows.into_iter().enumerate() {
-            let y = ROWS_TOP + row_height * i as i32 + row_height / 2;
-            self.paint.line(
-                &[
-                    (49, ROWS_TOP + row_height * i as i32),
-                    (711, ROWS_TOP + row_height * i as i32),
-                ],
-                0xd8e3f7,
-                1.,
-            );
-            self.toggle(row, y, row_height);
-            if row.id == EnableTranslation {
-                self.language_button([504, y - 13, 122, 26], v.draft.language);
-            }
-        }
+            436,
+            667,
+        );
+        self.dropdown(AutoKind, [264, 341, 122, 28], v.auto_kind.label());
+        self.dropdown(TranslateKind, [264, 381, 122, 28], v.translate_kind.label());
+        self.language_button([513, 381, 122, 28], draft.language);
+        self.paint
+            .left([437, 395, 76], "默认语言", 13, false, SECONDARY);
+        self.paint.left(
+            [411, 355, 230],
+            "语音、截图、文件分别保存",
+            13,
+            false,
+            SECONDARY,
+        );
+        self.paint.left([50, 307, 98], "全局快捷键", 14, true, INK);
+        let key = if v.record_key {
+            "请按组合键…".into()
+        } else {
+            draft
+                .shortcut
+                .map(Shortcut::label)
+                .unwrap_or_else(|| "未设置".into())
+        };
+        self.button(RecordKey, [150, 291, 165, 32], &key);
+        self.button(ClearKey, [323, 291, 58, 32], "清空");
+        self.paint
+            .left([425, 307, 104], "按下时执行", 14, false, SECONDARY);
+        self.dropdown(
+            ShortcutTarget,
+            [536, 291, 175, 32],
+            draft.shortcut_kind().label(),
+        );
         let c = &mut self.paint;
-        setting_icon(c, SettingIcon::Size, 61, 268, INK);
-        c.left([82, 268, 180], "桌宠大小", 15, true, INK);
-        c.rect([411, 248, 300, 41], 13, 0xeff3fc);
-        for (i, (id, name, w, h)) in [
-            (Small, "小巧", 21, 18),
-            (Medium, "标准", 26, 23),
-            (Large, "较大", 33, 28),
-        ]
-        .into_iter()
-        .enumerate()
+        c.image(portrait, [48, 247, 26, 22]);
+        c.left([80, 258, 70], "桌宠大小", 14, true, INK);
+        c.rect([150, 241, 164, 34], 11, 0xeff3fc);
+        for (i, (id, name)) in [(Small, "小巧"), (Medium, "标准"), (Large, "较大")]
+            .into_iter()
+            .enumerate()
         {
-            let x = 414 + i as i32 * 99;
-            let b = [x, 251, 96, 35];
-            self.buttons.push(Button(id, b, name));
-            let selected = v.draft.size == i;
-            if selected {
-                c.rect(b, 10, 0x879afa);
-                c.rect([x + 1, 252, 94, 33], 9, WHITE)
-            } else if self.hover == Some(id) {
-                c.rect(b, 10, 0xfafcff)
+            let x = 153 + i as i32 * 53;
+            let b = [x, 244, 52, 28];
+            self.buttons.push(Button(id, b, name.into()));
+            let selected = draft.size == i;
+            if selected || self.hover == Some(id) {
+                c.rect(b, 8, WHITE);
             }
-            let left = x + (96 - w - 34) / 2;
-            c.image(portrait, [left, 251 + (35 - h) / 2, w, h]);
             c.label(
-                [left + w + 5, 251, 32, 35],
+                b,
                 name,
-                14,
+                13,
                 true,
                 if selected { ACCENT } else { SECONDARY },
                 true,
@@ -626,7 +632,16 @@ impl Layout {
         } else {
             WARN
         };
-        if let Some((key, prefs)) = v.notice.split_once('\n') {
+        if v.notice.is_empty() && v.draft.shortcut == Some(Shortcut::DEFAULT) {
+            self.paint.label(
+                [132, 471, 456, 48],
+                "桌宠唤醒时，Ctrl+T 会占用浏览器的新建标签页快捷键",
+                13,
+                false,
+                WARN,
+                true,
+            );
+        } else if let Some((key, prefs)) = v.notice.split_once('\n') {
             self.paint
                 .label([132, 470, 456, 23], key, 14, false, notice_ink, true);
             self.paint
@@ -665,6 +680,9 @@ pub struct View {
     pub reveal: bool,
     pub clear: bool,
     pub draft: Prefs,
+    pub record_key: bool,
+    pub auto_kind: Kind,
+    pub translate_kind: Kind,
     pub notice: String,
     pub good: bool,
 }

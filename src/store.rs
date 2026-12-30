@@ -131,40 +131,124 @@ pub fn short_error(e: &io::Error) -> String {
         e.to_string()
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Speech,
+    Screenshot,
+    Document,
+}
+impl Kind {
+    pub const ALL: [Self; 3] = [Self::Speech, Self::Screenshot, Self::Document];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Speech => "语音识别",
+            Self::Screenshot => "截图识别",
+            Self::Document => "文件识别",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub modifiers: u32,
+    pub key: u32,
+}
+impl Shortcut {
+    pub const DEFAULT: Self = Self {
+        modifiers: 2,
+        key: b'T' as u32,
+    };
+    pub fn new(modifiers: u32, key: u32) -> Option<Self> {
+        (matches!(key, 48..=57 | 65..=90 | 112..=135)
+            && modifiers <= 7
+            && (modifiers & 3 != 0 || key >= 112))
+            .then_some(Self { modifiers, key })
+    }
+    pub fn label(self) -> String {
+        let mut out = String::new();
+        for (flag, name) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+")] {
+            if self.modifiers & flag != 0 {
+                out.push_str(name);
+            }
+        }
+        if self.key >= 112 {
+            out.push_str(&format!("F{}", self.key - 111));
+        } else {
+            out.push(self.key as u8 as char);
+        }
+        out
+    }
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Prefs {
     pub size: usize,
     pub pin: bool,
-    pub auto: bool,
+    pub auto: [bool; 3],
     pub erase: bool,
     pub autostart: bool,
-    pub translation: bool,
+    pub translation: [bool; 3],
     pub language: Language,
+    pub shortcut: Option<Shortcut>,
+    pub file_shortcut: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             size: 1,
             pin: true,
-            auto: false,
+            auto: [false; 3],
             erase: true,
             autostart: false,
-            translation: false,
+            translation: [false, true, true],
             language: Language::default(),
+            shortcut: Some(Shortcut::DEFAULT),
+            file_shortcut: false,
         }
     }
 }
 impl Prefs {
+    pub fn shortcut_kind(self) -> Kind {
+        if self.file_shortcut {
+            Kind::Document
+        } else {
+            Kind::Screenshot
+        }
+    }
+    pub fn auto_copy(self, kind: Kind) -> bool {
+        self.auto[kind as usize]
+    }
+    pub fn shows_translation(self, kind: Kind) -> bool {
+        self.translation[kind as usize]
+    }
+    pub fn toggle_auto(&mut self, kind: Kind) {
+        self.auto[kind as usize] ^= true;
+    }
+    pub fn toggle_translation(&mut self, kind: Kind) {
+        self.translation[kind as usize] ^= true;
+    }
     fn bits(self) -> u32 {
+        // Zero in all new fields preserves v10 settings and supplies OCR defaults.
+        let shortcut = match self.shortcut {
+            Some(Shortcut::DEFAULT) => 0,
+            None => 1,
+            Some(s) => s.key | (s.modifiers << 8),
+        };
+
         self.size as u32
             | (self.pin as u32) << 2
-            | (self.auto as u32) << 3
+            | (self.auto[0] as u32) << 3
             | (self.erase as u32) << 4
-            | (self.translation as u32) << 5
+            | (self.translation[0] as u32) << 5
             | self.language.index() << 6
+            | (self.auto[1] as u32) << 10
+            | (self.auto[2] as u32) << 11
+            | (!self.translation[1] as u32) << 12
+            | (!self.translation[2] as u32) << 13
+            | (self.file_shortcut as u32) << 14
+            | shortcut << 15
     }
     fn decode(bits: u32) -> Self {
-        let Some(language) = Language::from_index(bits >> 6) else {
+        let Some(language) = Language::from_index((bits >> 6) & 15) else {
             return Self::default();
         };
         if bits & 3 == 3 {
@@ -173,11 +257,16 @@ impl Prefs {
         Self {
             size: (bits & 3) as usize,
             pin: bits & 4 != 0,
-            auto: bits & 8 != 0,
+            auto: [bits & 8 != 0, bits & 1024 != 0, bits & 2048 != 0],
             erase: bits & 16 != 0,
             autostart: false,
-            translation: bits & 32 != 0,
+            translation: [bits & 32 != 0, bits & 4096 == 0, bits & 8192 == 0],
             language,
+            file_shortcut: bits & 16384 != 0,
+            shortcut: match bits >> 15 {
+                0 => Some(Shortcut::DEFAULT),
+                s => Shortcut::new(s >> 8, s & 255),
+            },
         }
     }
     pub fn load() -> Self {
@@ -460,13 +549,13 @@ fn preferences_round_trip() {
         if b & 3 != 3 {
             let old = Prefs::decode(b);
             assert_eq!(old.bits(), b);
-            assert!(!old.translation);
+            assert!(!old.shows_translation(Kind::Speech));
             assert_eq!(old.language.name(), "英语");
             for language in Language::all() {
                 for translation in [false, true] {
                     let prefs = Prefs {
                         language,
-                        translation,
+                        translation: [translation, true, true],
                         ..old
                     };
                     assert_eq!(Prefs::decode(prefs.bits()), prefs);
@@ -474,7 +563,48 @@ fn preferences_round_trip() {
             }
         }
     }
-    assert!(!Prefs::decode(0xffff).auto);
-    assert!(!Prefs::default().auto);
+    assert_eq!(Prefs::decode(0xffff).auto, [false; 3]);
+    assert_eq!(Prefs::default().auto, [false; 3]);
     assert!(!Prefs::default().autostart)
+}
+
+#[test]
+fn shortcuts_and_each_recognition_mode_round_trip() {
+    let old = Prefs::decode(61 | (3 << 6));
+    assert_eq!(old.shortcut.unwrap().label(), "Ctrl+T");
+    assert_eq!(old.translation, [true, true, true]);
+    assert_eq!(old.auto, [true, false, false]);
+    for mask in 0..128 {
+        for shortcut in [
+            None,
+            Some(Shortcut::DEFAULT),
+            Shortcut::new(5, 82),
+            Shortcut::new(0, 112),
+        ] {
+            let mut prefs = Prefs {
+                shortcut,
+                file_shortcut: mask & 64 != 0,
+                ..old
+            };
+            for (index, kind) in Kind::ALL.into_iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    prefs.toggle_auto(kind);
+                }
+                if mask & (8 << index) != 0 {
+                    prefs.toggle_translation(kind);
+                }
+                assert_eq!(
+                    prefs.auto_copy(kind),
+                    old.auto_copy(kind) ^ (mask & (1 << index) != 0)
+                );
+                assert_eq!(
+                    prefs.shows_translation(kind),
+                    old.shows_translation(kind) ^ (mask & (8 << index) != 0)
+                );
+            }
+            assert_eq!(Prefs::decode(prefs.bits()), prefs);
+        }
+    }
+    assert!(Shortcut::new(0, 84).is_none());
+    assert!(Shortcut::new(2, 27).is_none());
 }

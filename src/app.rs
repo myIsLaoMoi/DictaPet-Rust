@@ -1,18 +1,22 @@
 //! The UI thread owns every HWND and bitmap. Native callbacks only paint or
 //! enqueue commands; window state changes happen back in the message loop.
+use crate::snip;
 use crate::{
     autostart,
     dock::{Dock, Edge},
     draw::*,
     motion::{Motion, POPUP_MS, TRANSITION_MS, popup_frame},
     session::{Event, Job},
-    store::{self, CopyRecord, Key, Prefs},
+    store::{self, CopyRecord, Key, Kind, Prefs, Shortcut},
     view::{
         Action::{self, *},
         Artwork, Auth, Bubble, Button, ENTRY_RECT, Feedback, Layout, Pet, TranslationView, View,
     },
 };
-use dictapet_rust::{Error, Language};
+use dictapet_rust::{
+    Error, Language,
+    ocr::{self, Recognition, Source},
+};
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -36,6 +40,8 @@ const ENTRY_CHANGED: u32 = WM_APP + 6;
 const ENTRY_FOCUS: u32 = WM_APP + 7;
 const EDITOR_CHANGED: u32 = WM_APP + 8;
 const CAPTURE_LOST: u32 = WM_APP + 9;
+const RESIZE_DOCUMENT: u32 = WM_APP + 10;
+const HOTKEY: i32 = 87;
 const MOTION_TIMER: usize = 3;
 const POPUP_TIMER: usize = 4;
 const SWITCH_TIMER: usize = 2;
@@ -65,7 +71,8 @@ fn set_text(hwnd: HWND, s: &str) {
 }
 fn text(hwnd: HWND) -> String {
     unsafe {
-        let mut buf = vec![0; GetWindowTextLengthW(hwnd).clamp(0, 262144) as usize + 1];
+        let mut buf =
+            vec![0; GetWindowTextLengthW(hwnd).clamp(0, ocr::EDIT_LIMIT as i32) as usize + 1];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
@@ -171,6 +178,8 @@ impl Placement {
             width,
             editor_height: 0,
             below: false,
+            document: false,
+            truncated: false,
         };
         let height = |n: i32| ((n * line_height + 2) as f32 / k).ceil() as i32;
         let mut rows = lines.clamp(1, 7);
@@ -271,7 +280,7 @@ fn render(h: HWND, mut layout: Layout, k: f32, reset: bool) -> Result<()> {
                 child = GetWindow(child, GW_HWNDNEXT)
             }
         }
-        for &Button(id, [x, y, w, height], name) in &layout.buttons {
+        for &Button(id, [x, y, w, height], ref name) in &layout.buttons {
             let mut btn = GetDlgItem(h, id as i32);
             if btn.is_null() {
                 btn = CreateWindowExW(
@@ -296,7 +305,7 @@ fn render(h: HWND, mut layout: Layout, k: f32, reset: bool) -> Result<()> {
                 MoveWindow(btn, x, y, w, height, 0);
                 show(btn, true)
             }
-            if text(btn) != name {
+            if text(btn) != *name {
                 set_text(btn, name);
             }
             invalidate(btn);
@@ -391,6 +400,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PostMessageW(h, QUIT, 0, 0);
                 0
             }
+            WM_GETMINMAXINFO
+                if l != 0 && GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0 =>
+            {
+                let limits = &mut *(l as *mut MINMAXINFO);
+                let k = GetDpiForSystem() as f32 / 96.;
+                limits.ptMinTrackSize = POINT {
+                    x: px(490, k),
+                    y: px(300, k),
+                };
+                0
+            }
+            WM_SIZE if GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0 => {
+                if w != SIZE_MINIMIZED as usize {
+                    PostMessageW(h, RESIZE_DOCUMENT, 0, 0);
+                }
+                0
+            }
             WM_SIZE if w == SIZE_MINIMIZED as usize => {
                 PostMessageW(h, CANCEL, 0, 0);
                 0
@@ -413,6 +439,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_LBUTTONDOWN
                 if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED == 0
+                    && GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME == 0
                     && ((l >> 16) & 65535) < 90 =>
             {
                 ReleaseCapture();
@@ -471,7 +498,12 @@ fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, key: bool) -> Result<HWND> {
             return Err(FAILURE);
         }
         SendMessageW(e, WM_SETFONT, font as _, 1);
-        SendMessageW(e, EM_SETLIMITTEXT, if key { 1281 } else { 262144 }, 0);
+        SendMessageW(
+            e,
+            EM_SETLIMITTEXT,
+            if key { 1281 } else { ocr::EDIT_LIMIT },
+            0,
+        );
         if key {
             SendMessageW(
                 e,
@@ -584,9 +616,9 @@ struct Translation {
 }
 impl Translation {
     // A missing source starts a blank text session, independent of speech preferences.
-    fn for_bubble(prefs: &Prefs, recognized: Option<String>) -> Option<Self> {
+    fn for_bubble(prefs: &Prefs, kind: Kind, recognized: Option<String>) -> Option<Self> {
         let standalone = recognized.is_none();
-        (standalone || prefs.translation).then(|| Self {
+        (standalone || prefs.shows_translation(kind)).then(|| Self {
             source: recognized.unwrap_or_default(),
             language: prefs.language,
             standalone,
@@ -646,6 +678,10 @@ impl Translation {
             self.warning = Some("请先填写原文");
             return;
         }
+        if self.source.len() > 131072 && !self.standalone {
+            self.warning = Some("原文过长，请分段翻译");
+            return;
+        }
         let source = self.source.clone();
         let target = self.language;
         self.warning = None;
@@ -686,6 +722,41 @@ impl Translation {
     }
 }
 
+fn choose_kind(owner: HWND, id: Action, current: Kind) -> Option<Kind> {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+            if id == ShortcutTarget && kind == Kind::Speech {
+                continue;
+            }
+            AppendMenuW(
+                menu,
+                if kind == current {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                i + 1,
+                wide(kind.label()).as_ptr(),
+            );
+        }
+        let anchor = window(GetDlgItem(owner, id as i32));
+        let choice = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            anchor.left,
+            anchor.bottom,
+            0,
+            owner,
+            null(),
+        );
+        DestroyMenu(menu);
+        Kind::ALL.get((choice as usize).checked_sub(1)?).copied()
+    }
+}
 fn choose_language(owner: HWND, current: Language) -> Option<Language> {
     unsafe {
         let menu = CreatePopupMenu();
@@ -751,6 +822,13 @@ struct App {
     probe: Option<Request<()>>,
     translation: Option<Translation>,
     job: Option<Job>,
+    ocr: Option<Request<Recognition>>,
+    kind: Kind,
+    truncated: bool,
+    hotkey: bool,
+    // Swap the active result pane so both windows use one editor/translation flow.
+    other_pane: (HWND, HWND),
+    in_document: bool,
     begin: Option<Instant>,
     processing: bool,
     clipboard: Option<CopyRecord>,
@@ -801,6 +879,25 @@ impl App {
             let font = font(px(16, k), false);
             let entry = edit(home, ENTRY_RECT, k, font, true)?;
             let editor = edit(bubble, [29, 61, 380, 48], k, font, false)?;
+            let doc = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class.as_ptr(),
+                wide("DictaPet · 文件识别").as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                px(740, k).min(width),
+                px(650, k).min(height),
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if doc.is_null() {
+                return Err(FAILURE);
+            }
+            let doc_editor = edit(doc, [29, 61, 600, 400], k, font, false)?;
+            ShowScrollBar(doc_editor, SB_VERT, 1);
             let prefs = if demo {
                 Prefs::default()
             } else {
@@ -837,6 +934,12 @@ impl App {
                 probe: None,
                 translation: None,
                 job: None,
+                ocr: None,
+                kind: Kind::Speech,
+                truncated: false,
+                hotkey: false,
+                other_pane: (doc, doc_editor),
+                in_document: false,
                 begin: None,
                 processing: false,
                 clipboard: None,
@@ -869,6 +972,7 @@ impl App {
         unsafe {
             if self.keys.is_some()
                 || self.job.is_some()
+                || self.ocr.is_some()
                 || self.probe.is_some()
                 || self
                     .translation
@@ -909,6 +1013,11 @@ impl App {
         }
         Ok(())
     }
+    fn swap_pane(&mut self) {
+        std::mem::swap(&mut self.bubble, &mut self.other_pane.0);
+        std::mem::swap(&mut self.editor, &mut self.other_pane.1);
+        self.in_document = !self.in_document;
+    }
     fn dismiss(&mut self) {
         self.translation = None;
         self.timer();
@@ -916,6 +1025,12 @@ impl App {
         self.end_popup();
         self.placement = None;
         set_text(self.editor, "");
+        if self.in_document {
+            FRAMES.with_borrow_mut(|frames| frames.retain(|f| f.hwnd != self.bubble));
+            self.swap_pane();
+        }
+        self.kind = Kind::Speech;
+        self.truncated = false;
         if let Some(record) = self.clipboard.take()
             && !record.clear(self.home)
         {
@@ -926,7 +1041,9 @@ impl App {
     fn cancel(&mut self) {
         self.stop_slide();
         self.stop_probe();
-        if self.job.take().is_some() {
+        let audio = self.job.take();
+        let ocr = self.ocr.take();
+        if audio.is_some() || ocr.is_some() {
             self.v.notice = "已取消本次任务，后续结果将被丢弃。".into()
         }
         self.begin = None;
@@ -935,6 +1052,8 @@ impl App {
         self.dismiss();
     }
     fn launcher(&mut self, settings: bool) -> Result<()> {
+        self.release_key();
+        self.v.record_key = false;
         self.cancel();
         self.stop_motion();
         self.v.settings = settings;
@@ -983,6 +1102,9 @@ impl App {
         self.stop_probe();
         if !self.v.key.ready() {
             return self.launcher(true);
+        }
+        if !self.hotkey {
+            self.hotkey = self.prefs.shortcut.is_some_and(|s| self.register(s));
         }
         self.v.running = true;
         self.v.notice.clear();
@@ -1084,7 +1206,7 @@ impl App {
             return false;
         };
         let now = Instant::now();
-        let idle = self.job.is_none() && self.placement.is_none();
+        let idle = self.job.is_none() && self.ocr.is_none() && self.placement.is_none();
         let old_amount = self.dock.amount;
         let dock_ms = self
             .dock
@@ -1210,7 +1332,46 @@ impl App {
             );
         }
     }
+    fn position_document(&mut self, refresh: bool) -> Result<()> {
+        let mut area = RECT::default();
+        unsafe {
+            GetClientRect(self.bubble, &mut area);
+        }
+        let w = (area.right as f32 / self.k).ceil() as i32;
+        let h = (area.bottom as f32 / self.k).ceil() as i32;
+        if w < 300 || h < 156 {
+            return Ok(());
+        }
+        let layout = Bubble {
+            width: w,
+            editor_height: h - 132,
+            below: false,
+            document: true,
+            truncated: self.truncated,
+        };
+        let next = Placement {
+            layout,
+            x: 0,
+            y: 0,
+            tip: 0,
+        };
+        let resize = self.placement != Some(next);
+        self.placement = Some(next);
+        if resize {
+            let [x, y, w, h] = layout.editor().map(|n| px(n, self.k));
+            unsafe {
+                MoveWindow(self.editor, x, y, w, h, 1);
+            }
+        }
+        if resize || refresh {
+            self.result_view(true)?;
+        }
+        Ok(())
+    }
     fn position_result(&mut self, refresh: bool) -> Result<()> {
+        if self.in_document {
+            return self.position_document(refresh);
+        }
         self.end_popup();
         let pet = window(self.pet);
         let area = work(POINT {
@@ -1245,6 +1406,7 @@ impl App {
             // Toggling the scrollbar changes the available line width.
             next = Placement::fit(pet, area, k, count(), self.line_height);
         }
+        next.layout.truncated = self.truncated;
         let b = next.layout;
         let resize = previous.is_none_or(|p| p.layout != b);
         self.placement = Some(next);
@@ -1306,11 +1468,16 @@ impl App {
         self.timer();
         self.feedback = match &result {
             Err(_) if self.v.auth == Auth::Rejected => Feedback::Rejected,
+            Err(_) if self.kind != Kind::Speech => Feedback::OcrError,
             Err(_) => Feedback::Error,
             Ok(_) => Feedback::Ready,
         };
-        let msg = result.unwrap_or_else(|e| e);
-        if !self.feedback.error() && self.prefs.auto && !self.demo {
+        let msg = editor_text(&result.unwrap_or_else(|e| e));
+        if !self.feedback.error()
+            && self.prefs.auto_copy(self.kind)
+            && !self.demo
+            && !self.truncated
+        {
             if let Some(rec) = CopyRecord::write(self.home, &msg) {
                 self.feedback = Feedback::Automatic;
                 self.clipboard = self.prefs.erase.then_some(rec)
@@ -1318,7 +1485,10 @@ impl App {
                 self.feedback = Feedback::Failed;
             }
         }
-        self.open_bubble(Some(editor_text(&msg)))
+        if !self.feedback.error() && self.kind == Kind::Document {
+            self.swap_pane();
+        }
+        self.open_bubble(Some(msg))
     }
     fn is_standalone(&self) -> bool {
         self.translation.as_ref().is_some_and(|t| t.standalone)
@@ -1327,7 +1497,9 @@ impl App {
         let standalone = recognized.is_none();
         set_text(
             self.bubble,
-            if standalone {
+            if self.in_document {
+                "DictaPet · 文件识别"
+            } else if standalone {
                 "DictaPet · 文字翻译"
             } else {
                 "DictaPet · 识别结果"
@@ -1340,7 +1512,7 @@ impl App {
         self.translation = if self.feedback.error() {
             None
         } else {
-            Translation::for_bubble(&self.prefs, recognized)
+            Translation::for_bubble(&self.prefs, self.kind, recognized)
         };
         unsafe {
             SendMessageW(self.editor, EM_SETSEL, 0, 0);
@@ -1352,8 +1524,16 @@ impl App {
         }
         self.paint_pet()?;
         show(self.editor, true);
-        self.begin_popup();
-        show(self.bubble, true);
+        if self.in_document {
+            unsafe {
+                ShowWindow(self.bubble, SW_RESTORE);
+                SetForegroundWindow(self.bubble);
+                SetFocus(self.editor);
+            }
+        } else {
+            self.begin_popup();
+            show(self.bubble, true);
+        }
         Ok(())
     }
     fn clicked(&mut self) -> Result<()> {
@@ -1362,6 +1542,9 @@ impl App {
         }
         if self.processing {
             return Ok(());
+        }
+        if self.placement.is_some() && self.feedback == Feedback::OcrError {
+            return self.start_ocr(self.kind);
         }
         if let Some(motion) = &mut self.motion {
             motion.tap(Instant::now());
@@ -1493,6 +1676,29 @@ impl App {
                 }
             }
         }
+        if let Some(request) = &self.ocr {
+            let result = match request.result.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty) => return self.paint_pet(),
+                Err(TryRecvError::Disconnected) => Err(Error::Ocr("识别任务中断，请重试。")),
+            };
+            self.ocr = None;
+            match result {
+                Ok(recognition) => {
+                    if !self.demo {
+                        self.v.auth = Auth::Verified;
+                    }
+                    self.truncated = recognition.truncated;
+                    return self.finish(Ok(recognition.text));
+                }
+                Err(error) => {
+                    if matches!(error, Error::Unauthorized | Error::Credential) {
+                        self.v.auth = Auth::Rejected;
+                    }
+                    return self.finish(Err(error.user_message().into()));
+                }
+            }
+        }
         while let Some(job) = &self.job {
             match job.events.try_recv() {
                 Ok(Event::Ready) => {
@@ -1580,15 +1786,144 @@ impl App {
         };
         self.refresh(false)
     }
-    fn save(&mut self) -> Result<()> {
-        self.v.good = false;
-        if self.demo {
-            self.prefs.translation = self.v.draft.translation;
-            self.prefs.language = self.v.draft.language;
-            self.v.notice = "翻译选项仅本次演示有效，未写入设置。".into();
+    fn register(&self, s: Shortcut) -> bool {
+        unsafe { RegisterHotKey(self.pet, HOTKEY, s.modifiers | MOD_NOREPEAT, s.key) != 0 }
+    }
+    fn release_key(&mut self) {
+        if self.hotkey {
+            unsafe {
+                UnregisterHotKey(self.pet, HOTKEY);
+            }
+            self.hotkey = false;
+        }
+    }
+    fn key_input(&mut self, key: u16) -> Result<()> {
+        if matches!(key, VK_CONTROL | VK_MENU | VK_SHIFT) {
+            return Ok(());
+        }
+        if key == VK_ESCAPE || key == VK_TAB {
+            self.v.record_key = false;
+            self.v.notice.clear();
             return self.refresh(false);
         }
+        let down = |vk: u16| unsafe { GetKeyState(vk as i32) < 0 };
+        let modifiers = ((down(VK_CONTROL) as u32) * MOD_CONTROL)
+            | ((down(VK_MENU) as u32) * MOD_ALT)
+            | ((down(VK_SHIFT) as u32) * MOD_SHIFT);
+        self.v.notice = if let Some(s) = Shortcut::new(modifiers, key as u32) {
+            self.v.record_key = false;
+            self.v.draft.shortcut = Some(s);
+            match (s.modifiers, s.key) {
+                (MOD_CONTROL, 84) => "Ctrl+T 会占用浏览器的新建标签页快捷键。",
+                (MOD_CONTROL, 82) => "Ctrl+R 会占用浏览器的刷新快捷键。",
+                _ => "保存后在桌宠唤醒时生效，可能覆盖其他软件的快捷键。",
+            }
+        } else {
+            "请按 Ctrl 或 Alt 加字母、数字，或使用功能键。Esc 取消。"
+        }
+        .into();
+        self.refresh(false)
+    }
+    fn start_ocr(&mut self, kind: Kind) -> Result<()> {
+        if self.motion.is_none() || self.job.is_some() || self.processing || self.drag.is_some() {
+            return Ok(());
+        }
+        if self.v.auth == Auth::Rejected || !self.v.key.ready() {
+            return self.launcher(true);
+        }
+        self.end_popup();
+        let source = match kind {
+            Kind::Speech => return Ok(()),
+            Kind::Screenshot => {
+                show(self.bubble, false);
+                show(self.pet, false);
+                let result = snip::screenshot(self.demo);
+                show(self.pet, true);
+                if self.placement.is_some() && !matches!(result, Ok(Some(_))) {
+                    show(self.bubble, true);
+                }
+                result
+            }
+            Kind::Document => snip::pick(self.pet, false, self.demo).map(|p| p.map(Source::File)),
+        };
+        let source = match source {
+            Ok(Some(input)) => input,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                unsafe {
+                    MessageBoxW(
+                        self.pet,
+                        wide(e).as_ptr(),
+                        wide("DictaPet").as_ptr(),
+                        MB_ICONWARNING,
+                    );
+                }
+                return Ok(());
+            }
+        };
+        self.dismiss();
+        self.kind = kind;
+        self.processing = true;
+        self.started = Instant::now();
+        let demo = self.demo;
+        let task = async move {
+            if demo {
+                let text = match source {
+                    Source::Region(pixels) => format!(
+                        "【离线演示 · 截图识别】{} × {} 像素\nThe quick brown fox jumps over the lazy dog.",
+                        pixels.width(),
+                        pixels.height()
+                    ),
+                    Source::File(_) => {
+                        "【离线演示 · 文件识别】\n第一页示例文字。\n\n第二页示例文字。".into()
+                    }
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                return Ok(Recognition {
+                    text,
+                    truncated: false,
+                });
+            }
+            let (_, key) = store::resolve().map_err(|_| Error::Credential)?;
+            ocr::recognize(&key, source).await
+        };
+        match Request::start("dictapet-ocr", task) {
+            Ok(request) => self.ocr = Some(request),
+            Err(_) => return self.finish(Err("无法启动识别，请稍后重试。".into())),
+        }
+        self.timer();
+        self.paint_pet()
+    }
+    fn save(&mut self) -> Result<()> {
+        self.v.good = false;
         self.stop_probe();
+        let mut unavailable = false;
+        if let Some(shortcut) = self.v.draft.shortcut {
+            unavailable = !self.register(shortcut);
+            if unavailable && self.prefs.shortcut != Some(shortcut) {
+                self.v.notice = "快捷键已被占用或无法注册，请更换或清空后再保存。".into();
+                return self.refresh(false);
+            }
+            if !unavailable {
+                unsafe {
+                    UnregisterHotKey(self.pet, HOTKEY);
+                }
+            }
+        }
+        if self.demo {
+            self.prefs.shortcut = self.v.draft.shortcut;
+            self.prefs.file_shortcut = self.v.draft.file_shortcut;
+            self.prefs.auto = self.v.draft.auto;
+            self.prefs.translation = self.v.draft.translation;
+            self.prefs.language = self.v.draft.language;
+            self.v.notice = if unavailable {
+                "快捷键被占用，可改键或使用右键菜单。"
+            } else {
+                "快捷键与识别选项仅本次演示有效，未写入设置。"
+            }
+            .into();
+            return self.refresh(false);
+        }
         self.keys = None;
         self.timer();
         let raw = text(self.entry);
@@ -1683,6 +2018,12 @@ impl App {
                 store::short_error(&e)
             ),
         };
+        if unavailable && prefs_ok {
+            self.v.good = false;
+            self.v
+                .notice
+                .push_str("\n快捷键不可用，请更换、清空或使用右键菜单。");
+        }
         self.refresh(true)
     }
     fn stop_slide(&mut self) {
@@ -1693,7 +2034,57 @@ impl App {
         }
     }
     fn do_action(&mut self, id: Action) -> Result<()> {
+        self.v.record_key = false;
         match id {
+            RecordKey => {
+                self.stop_probe();
+                self.v.record_key = true;
+                self.v.good = false;
+                self.v.notice = "按下组合键，Esc 取消。保存设置后生效。".into();
+                unsafe {
+                    SetFocus(GetDlgItem(self.home, RecordKey as i32));
+                }
+                return self.refresh(false);
+            }
+            ClearKey => self.v.draft.shortcut = None,
+            AutoKind | TranslateKind | ShortcutTarget => {
+                self.stop_slide();
+                let current = match id {
+                    AutoKind => self.v.auto_kind,
+                    TranslateKind => self.v.translate_kind,
+                    _ => self.v.draft.shortcut_kind(),
+                };
+                if let Some(kind) = choose_kind(self.home, id, current) {
+                    match id {
+                        AutoKind => self.v.auto_kind = kind,
+                        TranslateKind => self.v.translate_kind = kind,
+                        _ => self.v.draft.file_shortcut = kind == Kind::Document,
+                    }
+                }
+            }
+            Export => {
+                if !self.in_document {
+                    return Ok(());
+                }
+                let result = snip::pick(self.bubble, true, self.demo).and_then(|path| {
+                    if let Some(path) = path {
+                        std::fs::write(path, text(self.editor))
+                            .map_err(|_| "导出失败，请检查文件路径及写入权限。")?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    unsafe {
+                        MessageBoxW(
+                            self.bubble,
+                            wide(e).as_ptr(),
+                            wide("DictaPet").as_ptr(),
+                            MB_ICONWARNING,
+                        );
+                    }
+                }
+                return Ok(());
+            }
             Start => {
                 if self.v.auth == Auth::Rejected {
                     return self.launcher(true);
@@ -1750,9 +2141,9 @@ impl App {
             Small | Medium | Large => self.v.draft.size = id as usize - Small as usize,
             Pin => self.v.draft.pin ^= true,
             Autostart => self.v.draft.autostart ^= true,
-            Auto => self.v.draft.auto ^= true,
+            Auto => self.v.draft.toggle_auto(self.v.auto_kind),
             Erase => self.v.draft.erase ^= true,
-            EnableTranslation => self.v.draft.translation ^= true,
+            EnableTranslation => self.v.draft.toggle_translation(self.v.translate_kind),
             ChooseLanguage if self.v.settings => {
                 if let Some(language) = choose_language(self.home, self.v.draft.language) {
                     self.v.draft.language = language;
@@ -1821,6 +2212,24 @@ impl App {
                 return Ok(());
             }
             let busy = self.job.is_some() || self.processing;
+            let label = |kind: Kind| {
+                let mut s = kind.label().to_string();
+                if kind == Kind::Document {
+                    s.push('…');
+                }
+                if kind == self.prefs.shortcut_kind()
+                    && let Some(key) = self.prefs.shortcut
+                {
+                    s.push('\t');
+                    s.push_str(&key.label());
+                    if !self.hotkey {
+                        s.push_str("（不可用）");
+                    }
+                }
+                s
+            };
+            let screenshot = label(Kind::Screenshot);
+            let document = label(Kind::Document);
             for (id, s) in [
                 (
                     5,
@@ -1830,6 +2239,8 @@ impl App {
                         "文字翻译"
                     },
                 ),
+                (6, screenshot.as_str()),
+                (7, document.as_str()),
                 (1, "打开启动台"),
                 (
                     2,
@@ -1847,7 +2258,7 @@ impl App {
                 }
                 AppendMenuW(
                     m,
-                    if matches!(id, 2 | 5) && busy {
+                    if matches!(id, 2 | 5..=7) && busy {
                         MF_GRAYED
                     } else {
                         MF_STRING
@@ -1869,6 +2280,8 @@ impl App {
             DestroyMenu(m);
             match id {
                 5 => self.standalone_translation(),
+                6 => self.start_ocr(Kind::Screenshot),
+                7 => self.start_ocr(Kind::Document),
                 1 => self.launcher(false),
                 2 => self.launcher(true),
                 3 => self.do_action(Hide),
@@ -1981,6 +2394,21 @@ impl App {
     fn handle(&mut self, m: &MSG) -> Result<bool> {
         unsafe {
             let h = m.hwnd;
+            if h == self.other_pane.0 && matches!(m.message, QUIT | COMMAND) {
+                return Ok(true);
+            }
+            if self.v.record_key {
+                if GetFocus() != GetDlgItem(self.home, RecordKey as i32)
+                    || m.message == WM_LBUTTONDOWN
+                {
+                    self.v.record_key = false;
+                    self.v.notice.clear();
+                    self.refresh(false)?;
+                } else if matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    self.key_input(m.wParam as u16)?;
+                    return Ok(true);
+                }
+            }
             if self.popup.is_some()
                 && matches!(
                     m.message,
@@ -1994,6 +2422,12 @@ impl App {
                 return Ok(true);
             }
             match m.message {
+                WM_HOTKEY if h == self.pet && self.hotkey && m.wParam == HOTKEY as usize => {
+                    self.start_ocr(self.prefs.shortcut_kind())?;
+                }
+                RESIZE_DOCUMENT if h == self.bubble && self.in_document && IsIconic(h) == 0 => {
+                    self.position_document(false)?;
+                }
                 EDITOR_CHANGED
                     if h == self.bubble && self.placement.is_some() && !self.feedback.error() =>
                 {
@@ -2048,6 +2482,7 @@ impl App {
                 WAKE => {
                     self.autostart = false;
                     if self.job.is_some()
+                        || self.ocr.is_some()
                         || self
                             .translation
                             .as_ref()
@@ -2168,10 +2603,11 @@ impl App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        self.release_key();
         self.stop_motion();
         self.cancel();
         unsafe {
-            for h in [self.bubble, self.pet, self.home] {
+            for h in [self.bubble, self.other_pane.0, self.pet, self.home] {
                 DestroyWindow(h);
             }
             DeleteObject(self.font);
@@ -2269,14 +2705,14 @@ mod tests {
             ..Default::default()
         };
         for enabled in [false, true] {
-            prefs.translation = enabled;
-            let speech = Translation::for_bubble(&prefs, Some("识别内容".into()));
+            prefs.translation[Kind::Speech as usize] = enabled;
+            let speech = Translation::for_bubble(&prefs, Kind::Speech, Some("识别内容".into()));
             assert_eq!(speech.is_some(), enabled);
             if let Some(t) = speech {
                 assert!(!t.view().standalone);
                 assert_eq!(t.current(), "识别内容");
             }
-            let mut t = Translation::for_bubble(&prefs, None).unwrap();
+            let mut t = Translation::for_bubble(&prefs, Kind::Speech, None).unwrap();
             assert!(t.view().standalone && t.should_resume());
             assert_eq!(t.current(), "");
             assert_eq!(t.language, prefs.language);
@@ -2289,6 +2725,21 @@ mod tests {
             t.finish(Ok("少々お待ちください".into()));
             assert!(t.view().standalone && t.view().show_output && t.should_resume());
             assert_eq!(t.source, "请稍等");
+        }
+    }
+    #[test]
+    fn ocr_and_speech_use_independent_translation_flags() {
+        let mut prefs = Prefs::default();
+        for (kind, expected) in [
+            (Kind::Speech, false),
+            (Kind::Screenshot, true),
+            (Kind::Document, true),
+        ] {
+            let enabled =
+                |p: &Prefs| Translation::for_bubble(p, kind, Some("example".into())).is_some();
+            assert_eq!(enabled(&prefs), expected);
+            prefs.toggle_translation(kind);
+            assert_eq!(enabled(&prefs), !expected);
         }
     }
     #[test]
@@ -2373,6 +2824,8 @@ mod tests {
                     width,
                     editor_height: 48,
                     below: false,
+                    document: false,
+                    truncated: false,
                 };
                 for state in [Feedback::Ready, Feedback::Error] {
                     let ui = Layout::bubble(1., None, b, state, Some(panel)).unwrap();
@@ -2493,6 +2946,8 @@ mod tests {
                         width,
                         editor_height,
                         below,
+                        document: false,
+                        truncated: false,
                     };
                     let [_, top, _, h] = b.editor();
                     let ui = Layout::bubble(1., None, b, feedback, None).unwrap();
@@ -2734,6 +3189,8 @@ mod tests {
         ] {
             let v = View {
                 settings,
+                auto_kind: Kind::Screenshot,
+                translate_kind: Kind::Screenshot,
                 key: Key::Missing,
                 ..Default::default()
             };
@@ -2762,7 +3219,7 @@ mod tests {
                 key: Key::Env,
                 focused: settings,
                 draft: Prefs {
-                    translation,
+                    translation: [translation, true, true],
                     ..Default::default()
                 },
                 running: !settings,
