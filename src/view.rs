@@ -1,10 +1,10 @@
 use crate::{
     draw::*,
-    store::{Key, Kind, Prefs, Shortcut},
+    store::{ChatPrefs, Key, Kind, Prefs, Shortcut},
 };
 use tiny_skia::Pixmap;
 mod floating;
-pub use floating::{Artwork, Bubble, Feedback, Pet, TranslationView};
+pub use floating::{Artwork, Bubble, ChatStage, Feedback, Pet, TranslationView};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Action {
@@ -39,6 +39,13 @@ pub enum Action {
     AutoKind,
     TranslateKind,
     Export,
+    GeneralTab,
+    ChatTab,
+    EnableChat,
+    Stella,
+    Tide,
+    StylePreset,
+    EditPrompt,
 }
 use Action::*;
 pub struct Button(pub Action, pub Box2, pub String);
@@ -48,6 +55,7 @@ pub struct Layout {
     pub hover: Option<Action>,
 }
 pub const ENTRY_RECT: Box2 = [64, 139, 418, 23];
+pub const STYLE_RECT: Box2 = [167, 308, 401, 23];
 const ACCENT: u32 = 0x465ffa;
 const INK: u32 = 0x152c58;
 const SECONDARY: u32 = 0x506689;
@@ -328,6 +336,15 @@ impl Layout {
         if !row.hint.is_empty() {
             c.left([264, y, 382], row.hint, 13, false, SECONDARY);
         }
+        self.draw_switch(x, y, row.value, hot);
+    }
+    fn switch(&mut self, id: Action, x: i32, y: i32, value: f32) {
+        self.buttons
+            .push(Button(id, [x - 6, y - 15, 56, 30], "启用语音聊天".into()));
+        self.draw_switch(x, y, value, self.hover == Some(id));
+    }
+    fn draw_switch(&mut self, x: i32, y: i32, value: f32, hot: bool) {
+        let c = &mut self.paint;
         let (off, on) = if hot {
             (0xa9badb, 0x344ae1)
         } else {
@@ -336,10 +353,10 @@ impl Layout {
         c.shade(
             [x, y - 12, 44, 24],
             12,
-            mix(off, 0x487ffc, row.value),
-            mix(off, on, row.value),
+            mix(off, 0x487ffc, value),
+            mix(off, on, value),
         );
-        let x = x + 3 + (20. * row.value).round() as i32;
+        let x = x + 3 + (20. * value).round() as i32;
         c.rect([x, y - 9, 18, 18], 9, WHITE);
     }
     pub fn launcher(
@@ -369,7 +386,17 @@ impl Layout {
         c.label([x + 20, 21, w - 28, 28], badge, 13, true, ink, true);
         c.line(&[(659, 27), (659, 43)], 0xb8c8ea, 1.);
         if v.settings {
-            ui.preferences(v, portrait)
+            ui.segment(
+                [187, 17, 216, 36],
+                [(GeneralTab, "常规设置"), (ChatTab, "语音聊天")],
+                v.chat_tab,
+            );
+            if v.chat_tab {
+                ui.chat_preferences(v)
+            } else {
+                ui.preferences(v, portrait)
+            }
+            ui.settings_footer(v);
         } else {
             ui.home(v)
         }
@@ -392,7 +419,11 @@ impl Layout {
         c.gradient_title([46, 142, 268, 64], "语音小助手", 52, 0x2c78fb, 0x7554f6);
         c.left(
             [48, 238, 340],
-            "点击录音，右键可截图、识别文件或翻译。",
+            if v.chat.enabled {
+                "点击录音，右键可聊天、识别或翻译。"
+            } else {
+                "点击录音，右键可截图、识别文件或翻译。"
+            },
             16,
             false,
             0x455d85,
@@ -424,7 +455,11 @@ impl Layout {
             c.line(&[(143, 496), (145, 498), (149, 494)], SECONDARY, 1.6);
             c.label(
                 [160, 478, 466, 36],
-                "录音、截图选区或所选文件将发送至 DeepSeek 识别，本应用不保存历史。",
+                if v.chat.enabled {
+                    "录音、文字、截图或文件将发送至 DeepSeek，本应用不保存历史。"
+                } else {
+                    "录音、截图选区或所选文件将发送至 DeepSeek 识别，本应用不保存历史。"
+                },
                 13,
                 false,
                 SECONDARY,
@@ -460,10 +495,109 @@ impl Layout {
         };
         self.button(id, [235, 279, 126, 48], name);
     }
+    fn segment(&mut self, [x, y, w, h]: Box2, options: [(Action, &str); 2], second: bool) {
+        self.paint.rect([x, y, w, h], 12, 0xe1e9fd);
+        let width = (w - 8) / 2;
+        for (i, (id, label)) in options.into_iter().enumerate() {
+            let rect = [x + 3 + i as i32 * (width + 2), y + 3, width, h - 6];
+            let selected = second == (i == 1);
+            self.buttons.push(Button(id, rect, label.into()));
+            if selected || self.hover == Some(id) {
+                self.paint.rect(rect, 9, WHITE);
+            }
+            self.paint.label(
+                rect,
+                label,
+                14,
+                true,
+                if selected { ACCENT } else { SECONDARY },
+                true,
+            );
+        }
+    }
+    fn shortcut_input(&mut self, v: &View, key: Option<Shortcut>, x: i32, y: i32) {
+        let label = if v.record_key {
+            "请按组合键…".into()
+        } else {
+            key.map(Shortcut::label).unwrap_or_else(|| "未设置".into())
+        };
+        self.button(RecordKey, [x, y, 165, 32], &label);
+        self.button(ClearKey, [x + 173, y, 58, 32], "清空");
+    }
+    fn chat_preferences(&mut self, v: &View) {
+        let c = &mut self.paint;
+        c.rect([44, 87, 400, 35], 0, WHITE);
+        c.rect([50, 91, 28, 28], 9, 0xeaf0ff);
+        for (i, h) in [3, 6, 9, 5, 3].into_iter().enumerate() {
+            c.rect([55 + i as i32 * 4, 105 - h, 2, h * 2], 1, ACCENT);
+        }
+        c.left([88, 104, 150], "启用语音聊天", 17, true, INK);
+        c.left(
+            [244, 105, 410],
+            "每次一问一答，回答结束后麦克风保持关闭。",
+            14,
+            false,
+            SECONDARY,
+        );
+        c.line(&[(49, 128), (711, 128)], 0xdde6f7, 1.);
+        c.left([50, 156, 102], "聊天快捷键", 14, true, INK);
+        c.left(
+            [400, 156, 310],
+            "按一次开始录音，再按一次停止并发送。",
+            14,
+            false,
+            SECONDARY,
+        );
+        c.left(
+            [50, 192, 665],
+            "也可右键桌宠选择「语音聊天」。录音和文字会发给 DeepSeek，可能产生费用。",
+            13,
+            false,
+            SECONDARY,
+        );
+        self.switch(EnableChat, 667, 105, v.level(EnableChat, v.chat.enabled));
+        self.shortcut_input(v, v.chat.shortcut, 154, 140);
+
+        let c = &mut self.paint;
+        c.rect([45, 242, 670, 207], 12, WHITE);
+        c.left([50, 267, 96], "朗读音色", 14, true, INK);
+        c.left(
+            [446, 267, 265],
+            "每次回答最多朗读 50 字，含标点。",
+            13,
+            false,
+            SECONDARY,
+        );
+        c.left([50, 319, 100], "风格与性格", 14, true, INK);
+        c.rect([154, 299, 428, 40], 10, 0xcfdbf3);
+        c.rect([155, 300, 426, 38], 9, 0xf8faff);
+        c.left(
+            [154, 358, 556],
+            "可选预设或直接输入。风格影响回答的措辞，留空使用默认风格。",
+            13,
+            false,
+            SECONDARY,
+        );
+        c.line(&[(49, 382), (711, 382)], 0xdde6f7, 1.);
+        c.left([50, 418, 100], "助手提示词", 14, true, INK);
+        c.left(
+            [154, 418, 416],
+            "内置简短回答规则。编辑后保存文件，下次提问生效。",
+            13,
+            false,
+            SECONDARY,
+        );
+        self.segment(
+            [154, 248, 264, 38],
+            [(Stella, "海星 · 女声"), (Tide, "暗潮 · 男声")],
+            v.chat.voice == dictapet_rust::chat::Voice::Tide,
+        );
+        self.dropdown(StylePreset, [594, 299, 116, 40], "选择预设");
+        self.button(EditPrompt, [594, 399, 116, 38], "编辑提示词");
+    }
     fn preferences(&mut self, v: &View, portrait: &Pixmap) {
         {
             let c = &mut self.paint;
-            c.left([184, 34, 120], "/   偏好设置", 16, true, SECONDARY);
             c.left([81, 103, 164], "DeepSeek API Key", 17, true, INK);
             c.line(&[(245, 96), (245, 111)], 0xd8e1f4, 1.);
             let (label, ink) = v.key_label();
@@ -565,16 +699,7 @@ impl Layout {
             SECONDARY,
         );
         self.paint.left([50, 307, 98], "全局快捷键", 14, true, INK);
-        let key = if v.record_key {
-            "请按组合键…".into()
-        } else {
-            draft
-                .shortcut
-                .map(Shortcut::label)
-                .unwrap_or_else(|| "未设置".into())
-        };
-        self.button(RecordKey, [150, 291, 165, 32], &key);
-        self.button(ClearKey, [323, 291, 58, 32], "清空");
+        self.shortcut_input(v, draft.shortcut, 150, 291);
         self.paint
             .left([425, 307, 104], "按下时执行", 14, false, SECONDARY);
         self.dropdown(
@@ -621,6 +746,8 @@ impl Layout {
             [644, 128, 66, 42],
             if v.clear { "撤销" } else { "清除" },
         );
+    }
+    fn settings_footer(&mut self, v: &View) {
         self.button(Back, [26, 474, 100, 42], "返回首页");
         self.button(Save, [594, 474, 140, 42], "保存设置");
         let notice_ink = if v.testing {
@@ -632,7 +759,16 @@ impl Layout {
         } else {
             WARN
         };
-        if v.notice.is_empty() && v.draft.shortcut == Some(Shortcut::DEFAULT) {
+        if v.notice.is_empty() && v.chat_tab {
+            self.paint.label(
+                [132, 471, 456, 48],
+                "与常规设置共用 API Key，保存后唤醒桌宠即可使用",
+                13,
+                false,
+                SECONDARY,
+                true,
+            );
+        } else if v.notice.is_empty() && v.draft.shortcut == Some(Shortcut::DEFAULT) {
             self.paint.label(
                 [132, 471, 456, 48],
                 "桌宠唤醒时，Ctrl+T 会占用浏览器的新建标签页快捷键",
@@ -668,6 +804,8 @@ pub enum Auth {
 }
 #[derive(Default)]
 pub struct View {
+    pub chat_tab: bool,
+    pub chat: ChatPrefs,
     pub focused: bool,
     pub slide: Option<(Action, std::time::Instant)>,
     pub settings: bool,

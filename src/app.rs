@@ -7,14 +7,16 @@ use crate::{
     draw::*,
     motion::{Motion, POPUP_MS, TRANSITION_MS, popup_frame},
     session::{Event, Job},
-    store::{self, CopyRecord, Key, Kind, Prefs, Shortcut},
+    store::{self, ChatPrefs, CopyRecord, Key, Kind, Prefs, Shortcut},
     view::{
         Action::{self, *},
-        Artwork, Auth, Bubble, Button, ENTRY_RECT, Feedback, Layout, Pet, TranslationView, View,
+        Artwork, Auth, Bubble, Button, ChatStage, ENTRY_RECT, Feedback, Layout, Pet, STYLE_RECT,
+        TranslationView, View,
     },
 };
 use dictapet_rust::{
     Error, Language,
+    chat::Voice,
     ocr::{self, Recognition, Source},
 };
 use std::{
@@ -41,11 +43,14 @@ const ENTRY_FOCUS: u32 = WM_APP + 7;
 const EDITOR_CHANGED: u32 = WM_APP + 8;
 const CAPTURE_LOST: u32 = WM_APP + 9;
 const RESIZE_DOCUMENT: u32 = WM_APP + 10;
+const STYLE_CHANGED: u32 = WM_APP + 11;
 const HOTKEY: i32 = 87;
+const CHAT_HOTKEY: i32 = 88;
 const MOTION_TIMER: usize = 3;
 const POPUP_TIMER: usize = 4;
 const SWITCH_TIMER: usize = 2;
 const KEY_INPUT: i32 = 2;
+const STYLE_INPUT: i32 = 3;
 const FAILURE: &str = "无法创建窗口或加载界面资源，请关闭其他程序后重试。";
 type Result<T> = std::result::Result<T, &'static str>;
 struct Frame {
@@ -365,7 +370,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let dc = w as HDC;
                 SetTextColor(dc, NAVY.swap_bytes() >> 8);
-                if l != 0 && GetDlgCtrlID(l as HWND) == KEY_INPUT {
+                if l != 0 && matches!(GetDlgCtrlID(l as HWND), KEY_INPUT | STYLE_INPUT) {
                     let color = 0xf8faff_u32.swap_bytes() >> 8;
                     SetBkColor(dc, color);
                     SetDCBrushColor(dc, color);
@@ -383,6 +388,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_COMMAND if w & 0xffff == KEY_INPUT as usize && w >> 16 == EN_CHANGE as usize => {
                 PostMessageW(h, ENTRY_CHANGED, 0, 0);
+                0
+            }
+            WM_COMMAND if w & 0xffff == STYLE_INPUT as usize && w >> 16 == EN_CHANGE as usize => {
+                PostMessageW(h, STYLE_CHANGED, 0, 0);
                 0
             }
             WM_COMMAND
@@ -472,13 +481,13 @@ fn make(class: &[u16], title: &str, ex: u32, w: i32, height: i32) -> Result<HWND
         Ok(h)
     }
 }
-fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, key: bool) -> Result<HWND> {
+fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, id: i32) -> Result<HWND> {
     unsafe {
         let [x, y, w, h] = b.map(|v| px(v, k));
-        let style = if key {
-            (ES_PASSWORD | ES_AUTOHSCROLL) as u32
-        } else {
-            (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
+        let style = match id {
+            KEY_INPUT => (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+            STYLE_INPUT => ES_AUTOHSCROLL as u32,
+            _ => (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
         };
         let e = CreateWindowExW(
             0,
@@ -490,7 +499,7 @@ fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, key: bool) -> Result<HWND> {
             w,
             h,
             parent,
-            (if key { KEY_INPUT } else { 1 }) as HMENU,
+            id as HMENU,
             GetModuleHandleW(null()),
             null(),
         );
@@ -501,15 +510,24 @@ fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, key: bool) -> Result<HWND> {
         SendMessageW(
             e,
             EM_SETLIMITTEXT,
-            if key { 1281 } else { ocr::EDIT_LIMIT },
+            match id {
+                KEY_INPUT => 1281,
+                STYLE_INPUT => 160,
+                _ => ocr::EDIT_LIMIT,
+            },
             0,
         );
-        if key {
+        if id == KEY_INPUT || id == STYLE_INPUT {
             SendMessageW(
                 e,
                 EM_SETCUEBANNER,
                 1,
-                wide("粘贴新的 API Key").as_ptr() as _,
+                wide(if id == KEY_INPUT {
+                    "粘贴新的 API Key"
+                } else {
+                    "例如：像朋友一样聊天，偶尔开个小玩笑"
+                })
+                .as_ptr() as _,
             );
         }
         Ok(e)
@@ -722,6 +740,45 @@ impl Translation {
     }
 }
 
+fn choose_style(owner: HWND, current: &str) -> Option<&'static str> {
+    const STYLES: [&str; 5] = ["", "温柔耐心", "活泼俏皮", "幽默风趣", "冷静理性"];
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        for (index, style) in STYLES.iter().enumerate() {
+            let name = if style.is_empty() {
+                "默认（清空）"
+            } else {
+                style
+            };
+            AppendMenuW(
+                menu,
+                if *style == current {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                index + 1,
+                wide(name).as_ptr(),
+            );
+        }
+        let anchor = window(GetDlgItem(owner, StylePreset as i32));
+        let choice = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            anchor.left,
+            anchor.bottom,
+            0,
+            owner,
+            null(),
+        );
+        DestroyMenu(menu);
+        STYLES.get((choice as usize).checked_sub(1)?).copied()
+    }
+}
+
 fn choose_kind(owner: HWND, id: Action, current: Kind) -> Option<Kind> {
     unsafe {
         let menu = CreatePopupMenu();
@@ -803,6 +860,7 @@ struct App {
     pet: HWND,
     bubble: HWND,
     entry: HWND,
+    style: HWND,
     editor: HWND,
     font: HFONT,
     k: f32,
@@ -814,6 +872,9 @@ struct App {
     motion_interval: u32,
     v: View,
     prefs: Prefs,
+    chat_prefs: ChatPrefs,
+    chat: Option<ChatStage>,
+    chat_hotkey: bool,
     demo: bool,
     autostart: bool,
     hover: Option<Action>,
@@ -877,8 +938,9 @@ impl App {
             );
             round(home, w, h, px(22, k));
             let font = font(px(16, k), false);
-            let entry = edit(home, ENTRY_RECT, k, font, true)?;
-            let editor = edit(bubble, [29, 61, 380, 48], k, font, false)?;
+            let entry = edit(home, ENTRY_RECT, k, font, KEY_INPUT)?;
+            let style = edit(home, STYLE_RECT, k, font, STYLE_INPUT)?;
+            let editor = edit(bubble, [29, 61, 380, 48], k, font, 1)?;
             let doc = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 class.as_ptr(),
@@ -896,7 +958,7 @@ impl App {
             if doc.is_null() {
                 return Err(FAILURE);
             }
-            let doc_editor = edit(doc, [29, 61, 600, 400], k, font, false)?;
+            let doc_editor = edit(doc, [29, 61, 600, 400], k, font, 1)?;
             ShowScrollBar(doc_editor, SB_VERT, 1);
             let prefs = if demo {
                 Prefs::default()
@@ -912,6 +974,7 @@ impl App {
                 pet,
                 bubble,
                 entry,
+                style,
                 editor,
                 font,
                 k,
@@ -926,6 +989,13 @@ impl App {
                 portrait: image(include_bytes!("../assets/portrait.png"))?,
                 v,
                 prefs,
+                chat_prefs: if demo {
+                    ChatPrefs::default()
+                } else {
+                    ChatPrefs::load()
+                },
+                chat: None,
+                chat_hotkey: false,
                 demo,
                 autostart: autostart_requested && !demo,
                 hover: None,
@@ -1009,7 +1079,8 @@ impl App {
         );
         render(self.home, ui, self.k, reset)?;
         if reset {
-            show(self.entry, self.v.settings)
+            show(self.entry, self.v.settings && !self.v.chat_tab);
+            show(self.style, self.v.settings && self.v.chat_tab);
         }
         Ok(())
     }
@@ -1019,6 +1090,11 @@ impl App {
         self.in_document = !self.in_document;
     }
     fn dismiss(&mut self) {
+        if self.chat.take().is_some() {
+            self.job = None;
+            self.begin = None;
+            self.processing = false;
+        }
         self.translation = None;
         self.timer();
         show(self.bubble, false);
@@ -1057,6 +1133,9 @@ impl App {
         self.cancel();
         self.stop_motion();
         self.v.settings = settings;
+        self.v.chat_tab = false;
+        self.v.chat = self.chat_prefs.clone();
+        set_text(self.style, &self.v.chat.style);
         self.v.focused = false;
         if settings && !self.demo {
             match autostart::enabled() {
@@ -1104,7 +1183,16 @@ impl App {
             return self.launcher(true);
         }
         if !self.hotkey {
-            self.hotkey = self.prefs.shortcut.is_some_and(|s| self.register(s));
+            self.hotkey = self
+                .prefs
+                .shortcut
+                .is_some_and(|s| self.register(HOTKEY, s));
+        }
+        if !self.chat_hotkey {
+            self.chat_hotkey = self
+                .chat_prefs
+                .active_key()
+                .is_some_and(|s| self.register(CHAT_HOTKEY, s));
         }
         self.v.running = true;
         self.v.notice.clear();
@@ -1235,7 +1323,19 @@ impl App {
         self.draw_pet()
     }
     fn draw_pet(&self) -> Result<()> {
-        let state = if self.processing {
+        let state = if let Some(stage) = self.chat {
+            match stage {
+                ChatStage::Question if self.processing => Pet::Processing,
+                ChatStage::Question if self.begin.is_none() => Pet::Opening,
+                ChatStage::Question => Pet::Question,
+                ChatStage::Thinking => Pet::Thinking,
+                ChatStage::Synthesizing => Pet::Synthesizing,
+                ChatStage::Speaking => Pet::Speaking,
+                ChatStage::Answered | ChatStage::NoAudio(_) => Pet::Answered,
+                ChatStage::Failed if self.v.auth == Auth::Rejected => Pet::CheckKey,
+                ChatStage::Failed => Pet::Idle,
+            }
+        } else if self.processing {
             Pet::Processing
         } else if self.begin.is_some() {
             Pet::Recording
@@ -1455,6 +1555,7 @@ impl App {
                 p.layout,
                 self.feedback,
                 self.translation.as_ref().map(Translation::view),
+                self.chat,
             )
             .ok_or(FAILURE)?,
             self.k,
@@ -1466,6 +1567,24 @@ impl App {
         self.begin = None;
         self.processing = false;
         self.timer();
+        if let Some(stage) = self.chat {
+            if matches!(stage, ChatStage::Speaking | ChatStage::Synthesizing) {
+                self.chat = Some(match result {
+                    Ok(_) => ChatStage::Answered,
+                    Err(_) if self.v.auth == Auth::Rejected => {
+                        ChatStage::NoAudio("合成失败，请检查 API Key")
+                    }
+                    Err(_) if stage == ChatStage::Speaking => {
+                        ChatStage::NoAudio("播放失败，请检查输出设备")
+                    }
+                    Err(e) if e.contains("402") => ChatStage::NoAudio("余额不足，未能合成语音"),
+                    Err(_) => ChatStage::NoAudio("语音合成失败，已保留文字"),
+                });
+                self.result_view(false)?;
+                return self.paint_pet();
+            }
+            self.chat = Some(ChatStage::Failed);
+        }
         self.feedback = match &result {
             Err(_) if self.v.auth == Auth::Rejected => Feedback::Rejected,
             Err(_) if self.kind != Kind::Speech => Feedback::OcrError,
@@ -1473,7 +1592,8 @@ impl App {
             Ok(_) => Feedback::Ready,
         };
         let msg = editor_text(&result.unwrap_or_else(|e| e));
-        if !self.feedback.error()
+        if self.chat.is_none()
+            && !self.feedback.error()
             && self.prefs.auto_copy(self.kind)
             && !self.demo
             && !self.truncated
@@ -1499,6 +1619,8 @@ impl App {
             self.bubble,
             if self.in_document {
                 "DictaPet · 文件识别"
+            } else if self.chat.is_some() {
+                "DictaPet · 语音聊天"
             } else if standalone {
                 "DictaPet · 文字翻译"
             } else {
@@ -1506,10 +1628,15 @@ impl App {
             },
         );
         unsafe {
-            SendMessageW(self.editor, EM_SETREADONLY, self.feedback.error() as _, 0);
+            SendMessageW(
+                self.editor,
+                EM_SETREADONLY,
+                (self.feedback.error() || self.chat.is_some()) as _,
+                0,
+            );
         }
         set_text(self.editor, recognized.as_deref().unwrap_or_default());
-        self.translation = if self.feedback.error() {
+        self.translation = if self.feedback.error() || self.chat.is_some() {
             None
         } else {
             Translation::for_bubble(&self.prefs, self.kind, recognized)
@@ -1537,13 +1664,26 @@ impl App {
         Ok(())
     }
     fn clicked(&mut self) -> Result<()> {
+        self.record(false)
+    }
+    fn chat_pressed(&mut self) -> Result<()> {
+        if !self.chat_prefs.enabled
+            || self.motion.is_none()
+            || self.drag.is_some()
+            || (self.job.is_some() && self.chat.is_none())
+        {
+            return Ok(());
+        }
+        self.record(true)
+    }
+    fn record(&mut self, chat: bool) -> Result<()> {
         if self.v.auth == Auth::Rejected && self.job.is_none() {
             return self.launcher(true);
         }
         if self.processing {
             return Ok(());
         }
-        if self.placement.is_some() && self.feedback == Feedback::OcrError {
+        if !chat && self.placement.is_some() && self.feedback == Feedback::OcrError {
             return self.start_ocr(self.kind);
         }
         if let Some(motion) = &mut self.motion {
@@ -1555,7 +1695,8 @@ impl App {
         } else {
             self.dismiss();
             self.started = Instant::now();
-            match Job::start(self.demo) {
+            self.chat = chat.then_some(ChatStage::Question);
+            match Job::start(self.demo, chat.then(|| self.chat_prefs.clone())) {
                 Ok(job) => self.job = Some(job),
                 Err(_) => return self.finish(Err("录音任务启动失败，请重试。".into())),
             }
@@ -1707,6 +1848,16 @@ impl App {
                 Ok(Event::Processing) => {
                     self.processing = true;
                 }
+                Ok(Event::Thinking) => self.chat = Some(ChatStage::Thinking),
+                Ok(Event::Answer(reply)) => {
+                    self.chat = Some(ChatStage::Synthesizing);
+                    self.feedback = Feedback::Ready;
+                    self.open_bubble(Some(reply))?;
+                }
+                Ok(Event::Speaking) => {
+                    self.chat = Some(ChatStage::Speaking);
+                    self.result_view(false)?;
+                }
                 Ok(Event::Authenticated(ok)) => {
                     self.v.auth = if ok { Auth::Verified } else { Auth::Rejected }
                 }
@@ -1786,10 +1937,16 @@ impl App {
         };
         self.refresh(false)
     }
-    fn register(&self, s: Shortcut) -> bool {
-        unsafe { RegisterHotKey(self.pet, HOTKEY, s.modifiers | MOD_NOREPEAT, s.key) != 0 }
+    fn register(&self, id: i32, s: Shortcut) -> bool {
+        unsafe { RegisterHotKey(self.pet, id, s.modifiers | MOD_NOREPEAT, s.key) != 0 }
     }
     fn release_key(&mut self) {
+        if self.chat_hotkey {
+            unsafe {
+                UnregisterHotKey(self.pet, CHAT_HOTKEY);
+            }
+            self.chat_hotkey = false;
+        }
         if self.hotkey {
             unsafe {
                 UnregisterHotKey(self.pet, HOTKEY);
@@ -1812,7 +1969,11 @@ impl App {
             | ((down(VK_SHIFT) as u32) * MOD_SHIFT);
         self.v.notice = if let Some(s) = Shortcut::new(modifiers, key as u32) {
             self.v.record_key = false;
-            self.v.draft.shortcut = Some(s);
+            if self.v.chat_tab {
+                self.v.chat.shortcut = Some(s);
+            } else {
+                self.v.draft.shortcut = Some(s);
+            }
             match (s.modifiers, s.key) {
                 (MOD_CONTROL, 84) => "Ctrl+T 会占用浏览器的新建标签页快捷键。",
                 (MOD_CONTROL, 82) => "Ctrl+R 会占用浏览器的刷新快捷键。",
@@ -1897,32 +2058,51 @@ impl App {
     fn save(&mut self) -> Result<()> {
         self.v.good = false;
         self.stop_probe();
-        let mut unavailable = false;
-        if let Some(shortcut) = self.v.draft.shortcut {
-            unavailable = !self.register(shortcut);
-            if unavailable && self.prefs.shortcut != Some(shortcut) {
-                self.v.notice = "快捷键已被占用或无法注册，请更换或清空后再保存。".into();
-                return self.refresh(false);
-            }
-            if !unavailable {
+        self.v.chat.style = text(self.style).trim().to_owned();
+        let chat_key = self.v.chat.active_key();
+        if chat_key.is_some() && chat_key == self.v.draft.shortcut {
+            self.v.notice = "聊天与识别快捷键重复，请更换或清空其中一个。".into();
+            return self.refresh(false);
+        }
+        let mut unavailable = Vec::new();
+        for (id, shortcut, old, label) in [
+            (HOTKEY, self.v.draft.shortcut, self.prefs.shortcut, "识别"),
+            (CHAT_HOTKEY, chat_key, self.chat_prefs.active_key(), "聊天"),
+        ] {
+            let Some(s) = shortcut else { continue };
+            if self.register(id, s) {
                 unsafe {
-                    UnregisterHotKey(self.pet, HOTKEY);
+                    UnregisterHotKey(self.pet, id);
                 }
+            } else if shortcut != old {
+                self.v.notice = format!("{label}快捷键已被占用或无法注册，请更换或清空。");
+                return self.refresh(false);
+            } else {
+                unavailable.push(format!("{label}键 {}", s.label()));
             }
         }
+        let warning = (!unavailable.is_empty())
+            .then(|| format!("{} 被占用，可改键或使用右键菜单。", unavailable.join("、")));
         if self.demo {
+            self.chat_prefs = self.v.chat.clone();
             self.prefs.shortcut = self.v.draft.shortcut;
             self.prefs.file_shortcut = self.v.draft.file_shortcut;
             self.prefs.auto = self.v.draft.auto;
             self.prefs.translation = self.v.draft.translation;
             self.prefs.language = self.v.draft.language;
-            self.v.notice = if unavailable {
-                "快捷键被占用，可改键或使用右键菜单。"
-            } else {
-                "快捷键与识别选项仅本次演示有效，未写入设置。"
-            }
-            .into();
+            self.v.notice =
+                warning.unwrap_or_else(|| "快捷键、语音聊天与识别选项仅本次演示有效。".into());
             return self.refresh(false);
+        }
+        if self.v.chat != self.chat_prefs {
+            if let Err(e) = self.v.chat.save() {
+                self.v.notice = format!(
+                    "聊天偏好保存失败（{}），请检查文件权限。",
+                    store::short_error(&e)
+                );
+                return self.refresh(false);
+            }
+            self.chat_prefs = self.v.chat.clone();
         }
         self.keys = None;
         self.timer();
@@ -2018,11 +2198,12 @@ impl App {
                 store::short_error(&e)
             ),
         };
-        if unavailable && prefs_ok {
+        if let Some(warning) = warning
+            && prefs_ok
+        {
             self.v.good = false;
-            self.v
-                .notice
-                .push_str("\n快捷键不可用，请更换、清空或使用右键菜单。");
+            self.v.notice.push('\n');
+            self.v.notice.push_str(&warning);
         }
         self.refresh(true)
     }
@@ -2036,6 +2217,42 @@ impl App {
     fn do_action(&mut self, id: Action) -> Result<()> {
         self.v.record_key = false;
         match id {
+            GeneralTab | ChatTab => {
+                self.stop_slide();
+                self.stop_probe();
+                self.v.chat_tab = id == ChatTab;
+                self.v.notice.clear();
+                self.hover = None;
+                self.refresh(true)?;
+                unsafe {
+                    SetFocus(GetDlgItem(self.home, id as i32));
+                }
+                return Ok(());
+            }
+            EnableChat => self.v.chat.enabled ^= true,
+            Stella => self.v.chat.voice = Voice::Stella,
+            Tide => self.v.chat.voice = Voice::Tide,
+            StylePreset => {
+                if let Some(s) = choose_style(self.home, &text(self.style)) {
+                    set_text(self.style, s);
+                    unsafe {
+                        SetFocus(self.style);
+                        SendMessageW(self.style, EM_SETSEL, s.encode_utf16().count(), -1);
+                    }
+                }
+            }
+            EditPrompt => {
+                self.v.good = false;
+                self.v.notice = if self.demo {
+                    "离线演示不会创建提示词文件。".into()
+                } else if let Err(e) = store::edit_prompt() {
+                    format!("无法打开提示词（{}）。", store::short_error(&e))
+                } else {
+                    self.v.good = true;
+                    "请用 UTF-8 保存，删除文件可恢复内置提示词。".into()
+                };
+                return self.refresh(false);
+            }
             RecordKey => {
                 self.stop_probe();
                 self.v.record_key = true;
@@ -2046,6 +2263,7 @@ impl App {
                 }
                 return self.refresh(false);
             }
+            ClearKey if self.v.chat_tab => self.v.chat.shortcut = None,
             ClearKey => self.v.draft.shortcut = None,
             AutoKind | TranslateKind | ShortcutTarget => {
                 self.stop_slide();
@@ -2196,7 +2414,10 @@ impl App {
             }
         }
         self.v.notice.clear();
-        if matches!(id, Pin | Autostart | Auto | Erase | EnableTranslation) {
+        if matches!(
+            id,
+            Pin | Autostart | Auto | Erase | EnableTranslation | EnableChat
+        ) {
             // The visual transition must never reschedule the audio or connection poll.
             if unsafe { SetTimer(self.home, SWITCH_TIMER, 16, None) } != 0 {
                 self.v.slide = Some((id, Instant::now()));
@@ -2230,6 +2451,21 @@ impl App {
             };
             let screenshot = label(Kind::Screenshot);
             let document = label(Kind::Document);
+            let mut chat_label = match (self.chat, self.processing) {
+                (Some(_), true) => "取消语音聊天",
+                (Some(ChatStage::Question), false) => "停止录音并发送",
+                _ => "语音聊天",
+            }
+            .to_owned();
+            if !self.processing
+                && let Some(s) = self.chat_prefs.active_key()
+            {
+                chat_label.push('\t');
+                chat_label.push_str(&s.label());
+                if !self.chat_hotkey {
+                    chat_label.push_str("（不可用）");
+                }
+            }
             for (id, s) in [
                 (
                     5,
@@ -2239,6 +2475,7 @@ impl App {
                         "文字翻译"
                     },
                 ),
+                (8, chat_label.as_str()),
                 (6, screenshot.as_str()),
                 (7, document.as_str()),
                 (1, "打开启动台"),
@@ -2253,12 +2490,15 @@ impl App {
                 (3, "收起桌宠"),
                 (4, "退出 DictaPet"),
             ] {
+                if id == 8 && !self.chat_prefs.enabled {
+                    continue;
+                }
                 if id == 1 || id == 4 {
                     AppendMenuW(m, MF_SEPARATOR, 0, null());
                 }
                 AppendMenuW(
                     m,
-                    if matches!(id, 2 | 5..=7) && busy {
+                    if (matches!(id, 2 | 5..=7) || (id == 8 && self.chat.is_none())) && busy {
                         MF_GRAYED
                     } else {
                         MF_STRING
@@ -2282,6 +2522,8 @@ impl App {
                 5 => self.standalone_translation(),
                 6 => self.start_ocr(Kind::Screenshot),
                 7 => self.start_ocr(Kind::Document),
+                8 if self.processing => self.do_action(Dismiss),
+                8 => self.chat_pressed(),
                 1 => self.launcher(false),
                 2 => self.launcher(true),
                 3 => self.do_action(Hide),
@@ -2382,7 +2624,9 @@ impl App {
                 WM_KEYDOWN if m.lParam & (1 << 30) == 0 => match m.wParam as u16 {
                     VK_RETURN | VK_SPACE => self.clicked()?,
                     VK_APPS => self.menu()?,
-                    VK_ESCAPE if self.placement.is_some() => self.do_action(Dismiss)?,
+                    VK_ESCAPE if self.placement.is_some() || self.chat.is_some() => {
+                        self.do_action(Dismiss)?
+                    }
                     VK_ESCAPE => self.launcher(false)?,
                     _ => return Ok(false),
                 },
@@ -2422,6 +2666,11 @@ impl App {
                 return Ok(true);
             }
             match m.message {
+                WM_HOTKEY
+                    if h == self.pet && self.chat_hotkey && m.wParam == CHAT_HOTKEY as usize =>
+                {
+                    self.chat_pressed()?;
+                }
                 WM_HOTKEY if h == self.pet && self.hotkey && m.wParam == HOTKEY as usize => {
                     self.start_ocr(self.prefs.shortcut_kind())?;
                 }
@@ -2429,7 +2678,10 @@ impl App {
                     self.position_document(false)?;
                 }
                 EDITOR_CHANGED
-                    if h == self.bubble && self.placement.is_some() && !self.feedback.error() =>
+                    if h == self.bubble
+                        && self.chat.is_none()
+                        && self.placement.is_some()
+                        && !self.feedback.error() =>
                 {
                     let mut status_changed = false;
                     if let Some(t) = &mut self.translation {
@@ -2452,6 +2704,11 @@ impl App {
                 }
                 ENTRY_FOCUS if h == self.home && self.v.settings => {
                     self.v.focused = GetFocus() == self.entry;
+                    self.refresh(false)?;
+                }
+                STYLE_CHANGED if h == self.home && self.v.chat_tab => {
+                    self.v.good = false;
+                    self.v.notice.clear();
                     self.refresh(false)?;
                 }
                 ENTRY_CHANGED if h == self.home && self.v.settings => {
@@ -2569,7 +2826,7 @@ impl App {
                         }
                     } else if key == VK_RETURN && h != self.editor {
                         if m.lParam & (1 << 30) == 0 {
-                            if h == self.entry {
+                            if h == self.entry || h == self.style {
                                 self.save()?
                             } else if let Some(id) = action(root, GetDlgCtrlID(h) as _) {
                                 self.do_action(id)?
@@ -2588,7 +2845,7 @@ impl App {
                         }
                     } else if key == 65
                         && GetKeyState(VK_CONTROL as i32) < 0
-                        && (h == self.entry || h == self.editor)
+                        && (h == self.entry || h == self.editor || h == self.style)
                     {
                         SendMessageW(h, EM_SETSEL, 0, -1);
                     } else {
@@ -2828,7 +3085,7 @@ mod tests {
                     truncated: false,
                 };
                 for state in [Feedback::Ready, Feedback::Error] {
-                    let ui = Layout::bubble(1., None, b, state, Some(panel)).unwrap();
+                    let ui = Layout::bubble(1., None, b, state, Some(panel), None).unwrap();
                     let has = |id| ui.buttons.iter().any(|btn| btn.0 == id);
                     for id in [Translate, ChooseLanguage, Copy] {
                         assert_eq!(has(id), !state.error());
@@ -2950,7 +3207,7 @@ mod tests {
                         truncated: false,
                     };
                     let [_, top, _, h] = b.editor();
-                    let ui = Layout::bubble(1., None, b, feedback, None).unwrap();
+                    let ui = Layout::bubble(1., None, b, feedback, None, None).unwrap();
                     let copy = ui.buttons.iter().find(|btn| btn.0 == Copy);
                     assert_eq!(copy.is_none(), feedback.error());
                     if let Some(Button(_, [_, y, _, _], name)) = copy {
@@ -3208,7 +3465,12 @@ mod tests {
             x + w <= a || a + c <= x || y + h <= b || b + d <= y
         }
         let portrait = image(include_bytes!("../assets/portrait.png")).unwrap();
-        for (settings, translation) in [(false, false), (true, false), (true, true)] {
+        for (settings, translation, chat_tab) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let background = if settings {
                 include_bytes!("../assets/settings.png").as_slice()
             } else {
@@ -3216,6 +3478,11 @@ mod tests {
             };
             let state = View {
                 settings,
+                chat_tab,
+                chat: ChatPrefs {
+                    enabled: true,
+                    ..Default::default()
+                },
                 key: Key::Env,
                 focused: settings,
                 draft: Prefs {
@@ -3239,9 +3506,23 @@ mod tests {
                 let mut rects = vec![];
                 assert_eq!(
                     layout.buttons.iter().any(|btn| btn.0 == ChooseLanguage),
-                    settings
+                    settings && !chat_tab
                 );
-                if settings {
+                if chat_tab {
+                    for id in [
+                        EnableChat,
+                        RecordKey,
+                        ClearKey,
+                        Stella,
+                        Tide,
+                        StylePreset,
+                        EditPrompt,
+                        Save,
+                    ] {
+                        assert_eq!(layout.buttons.iter().filter(|btn| btn.0 == id).count(), 1);
+                    }
+                    rects.push(scale(STYLE_RECT))
+                } else if settings {
                     rects.push(scale(ENTRY_RECT))
                 }
                 for Button(id, b, _) in layout.buttons {
@@ -3263,6 +3544,12 @@ mod tests {
                     rects.push(rect);
                 }
                 let frame = layout.paint.finish().unwrap();
+                if chat_tab {
+                    if k == 1. {
+                        frame.export("target/chat-settings.png")
+                    }
+                    continue;
+                }
                 if translation && k == 1. {
                     frame.export("target/translation-settings.png")
                 }

@@ -10,6 +10,11 @@ pub enum Pet {
     Idle,
     Opening,
     Recording,
+    Question,
+    Thinking,
+    Synthesizing,
+    Speaking,
+    Answered,
     Processing,
     TextTranslation,
     Complete,
@@ -124,7 +129,7 @@ impl Pet {
         pose: Pose,
     ) -> Option<Canvas> {
         let source = match (self, pose.eyes) {
-            (Self::Recording, _) => &art.speaking,
+            (Self::Recording | Self::Question | Self::Speaking, _) => &art.speaking,
             (Self::Idle, Eyes::Half) => &art.half,
             (Self::Idle, Eyes::Closed) => &art.closed,
             (Self::Complete, Eyes::Happy) => &art.smile,
@@ -182,6 +187,16 @@ impl Pet {
                 if demo { "演示中" } else { "录音中" },
             ),
             Self::Processing => (124, 0x6650e9, 0x8a3ed5, "正在识别"),
+            Self::Question => (158, 0xe54365, 0xcc2b56, "提问中"),
+            Self::Thinking => (124, 0x6650e9, 0x8a3ed5, "正在思考"),
+            Self::Synthesizing => (124, 0x6650e9, 0x8a3ed5, "合成语音"),
+            Self::Speaking => (
+                124,
+                0x3475f8,
+                0x6449f2,
+                if demo { "模拟朗读" } else { "正在朗读" },
+            ),
+            Self::Answered => (112, 0x00867d, 0x087965, "回答完成"),
             Self::TextTranslation => (112, 0x3475f8, 0x6449f2, "文字翻译"),
             Self::Complete => (112, 0x00867d, 0x087965, "识别完成"),
             Self::Retry => (112, 0xc75a26, 0xbc421f, "点击重试"),
@@ -211,7 +226,7 @@ impl Pet {
                 );
                 c.line(&[(a, y + 5), (a, y + 8)], WHITE, 1.6);
             }
-            Self::Recording => {
+            Self::Recording | Self::Question => {
                 // Activity indicator only. The capture process still owns all audio.
                 for i in 0..5 {
                     let h = 2
@@ -233,13 +248,17 @@ impl Pet {
                 );
                 return Some(c);
             }
-            Self::Opening | Self::Processing => {
+            Self::Opening
+            | Self::Processing
+            | Self::Thinking
+            | Self::Synthesizing
+            | Self::Speaking => {
                 for i in 0..3 {
                     let dy = ((phase * 7. - i as f32 * 1.4).sin() * 3.).round() as i32;
                     c.rect([a - 7 + i * 6, y - 2 + dy, 4, 4], 2, WHITE);
                 }
             }
-            Self::Complete => checkmark(&mut c, a, y, WHITE),
+            Self::Complete | Self::Answered => checkmark(&mut c, a, y, WHITE),
             Self::TextTranslation => {
                 setting_icon(&mut c, SettingIcon::Translation, a, y, WHITE);
             }
@@ -248,6 +267,17 @@ impl Pet {
         c.label([x + 29, y - 15, w - 39, 30], label, 14, true, WHITE, true);
         Some(c)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatStage {
+    Question,
+    Thinking,
+    Synthesizing,
+    Speaking,
+    Answered,
+    NoAudio(&'static str),
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +358,7 @@ impl Layout {
         b: Bubble,
         state: Feedback,
         translation: Option<TranslationView>,
+        chat: Option<ChatStage>,
     ) -> Option<Self> {
         let mut ui = Self {
             paint: Canvas::new(b.width, b.height(), k)?,
@@ -385,7 +416,13 @@ impl Layout {
             }
             c.left(
                 [53, y + 26, w - 112],
-                if err {
+                if chat.is_some() {
+                    if err {
+                        "语音聊天失败"
+                    } else {
+                        "语音聊天"
+                    }
+                } else if err {
                     "暂时无法识别"
                 } else if b.document {
                     "文件识别"
@@ -401,7 +438,14 @@ impl Layout {
         }
         c.rect([16, y + 49, w - 32, b.editor_height + 24], 13, edge);
         c.rect([17, y + 50, w - 34, b.editor_height + 22], 12, WHITE);
-        let (info, ink) = state.hint();
+        let (info, ink) = match (chat, state) {
+            (Some(ChatStage::NoAudio(reason)), _) => (reason, WARN),
+            (Some(ChatStage::Failed), Feedback::Error) => ("请用聊天快捷键或右键重新提问", WARN),
+            (Some(ChatStage::Synthesizing), Feedback::Ready) => ("正在合成语音…", BLUE),
+            (Some(ChatStage::Speaking), Feedback::Ready) => ("关闭气泡可停止朗读", BLUE),
+            (Some(ChatStage::Answered), Feedback::Ready) => ("本轮已结束，麦克风已关闭", TEAL),
+            _ => state.hint(),
+        };
         if b.document {
             ui.button(Export, [w - 129, y + 10, 111, 32], "导出 TXT");
         } else {

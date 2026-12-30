@@ -4,6 +4,7 @@ mod autostart;
 mod dock;
 mod draw;
 mod motion;
+mod playback;
 mod session;
 mod snip;
 mod store;

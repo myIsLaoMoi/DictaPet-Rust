@@ -1,5 +1,9 @@
 use crate::draw::wide;
-use dictapet_rust::Language;
+use dictapet_rust::{
+    Language,
+    chat::{DEFAULT_PROMPT, Voice},
+};
+use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -28,7 +32,7 @@ const LEGACY: SettingsLocation = SettingsLocation {
     local: r"VoicePet\Rust",
     portable: "VoicePet.data",
 };
-// Only numeric preferences and window coordinates can use this fallback.
+// Per-user settings only. Credentials never use this fallback.
 fn local_file(location: &SettingsLocation, name: &str) -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     dir.is_absolute()
@@ -93,21 +97,21 @@ fn write_number<T: FromRegValue + ToRegValue + PartialEq + std::fmt::Display>(
 ) -> io::Result<()> {
     // Use the same priority as read_number once a fallback has been created.
     if let Some(file) = settings_files(&CURRENT, name).find(|p| p.exists()) {
-        return write_local_number(&file, &value);
+        return write_local_file(&file, &value);
     }
     let Err(reg) = write_registry(name, &value) else {
         return Ok(());
     };
     let mut errors = format!("注册表{}", short_error(&reg));
     for file in settings_files(&CURRENT, name) {
-        match write_local_number(&file, &value) {
+        match write_local_file(&file, &value) {
             Ok(()) => return Ok(()),
             Err(e) => errors.push_str(&format!("，文件{}", short_error(&e))),
         }
     }
     Err(io::Error::other(errors))
 }
-fn write_local_number(file: &std::path::Path, value: impl std::fmt::Display) -> io::Result<()> {
+fn write_local_file(file: &std::path::Path, value: impl std::fmt::Display) -> io::Result<()> {
     let temp = file.with_extension(format!("{}.tmp", std::process::id()));
     let result = (|| {
         fs::create_dir_all(file.parent().unwrap())?;
@@ -148,10 +152,118 @@ impl Kind {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shortcut {
     pub modifiers: u32,
     pub key: u32,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatPrefs {
+    pub enabled: bool,
+    pub shortcut: Option<Shortcut>,
+    pub voice: Voice,
+    pub style: String,
+}
+impl Default for ChatPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shortcut: Shortcut::new(3, b'J' as u32),
+            voice: Voice::Stella,
+            style: String::new(),
+        }
+    }
+}
+
+impl ChatPrefs {
+    pub fn active_key(&self) -> Option<Shortcut> {
+        self.shortcut.filter(|_| self.enabled)
+    }
+
+    fn read(file: &std::path::Path) -> io::Result<Self> {
+        if file.metadata()?.len() > 8192 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let prefs: Self = serde_json::from_slice(&fs::read(file)?)?;
+        if prefs
+            .shortcut
+            .is_some_and(|s| Shortcut::new(s.modifiers, s.key).is_none())
+            || prefs.style.encode_utf16().count() > 160
+            || prefs.style.contains(['\0', '\n', '\r'])
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(prefs)
+    }
+
+    pub fn load() -> Self {
+        settings_files(&CURRENT, "Chat")
+            .find(|p| p.exists())
+            .and_then(|p| Self::read(&p).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let json = serde_json::to_string_pretty(self)?;
+        if let Some(file) = settings_files(&CURRENT, "Chat").find(|p| p.exists()) {
+            return write_local_file(&file, &json);
+        }
+        let mut error = io::ErrorKind::NotFound.into();
+        for file in settings_files(&CURRENT, "Chat") {
+            match write_local_file(&file, &json) {
+                Ok(()) => return Ok(()),
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
+    }
+}
+
+fn prompt_paths() -> impl Iterator<Item = PathBuf> {
+    settings_files(&CURRENT, "Chat").map(|p| p.with_file_name("prompts").join("chat.txt"))
+}
+fn read_prompt(path: &std::path::Path) -> Option<String> {
+    if path.metadata().ok()?.len() > 16_384 {
+        return None;
+    }
+    let contents = fs::read_to_string(path).ok()?;
+    let prompt = contents.trim_start_matches('\u{feff}').trim();
+    (!prompt.is_empty() && !prompt.contains('\0')).then(|| prompt.to_owned())
+}
+pub fn chat_prompt() -> String {
+    prompt_paths()
+        .find(|p| p.exists())
+        .and_then(|p| read_prompt(&p))
+        .unwrap_or_else(|| DEFAULT_PROMPT.into())
+}
+fn create_prompt(path: &std::path::Path) -> io::Result<()> {
+    use std::io::Write;
+    fs::create_dir_all(path.parent().unwrap())?;
+    match fs::File::create_new(path) {
+        Ok(mut file) => file.write_all(DEFAULT_PROMPT.as_bytes()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+pub fn edit_prompt() -> io::Result<()> {
+    let path = if let Some(path) = prompt_paths().find(|p| p.exists()) {
+        path
+    } else {
+        let mut created = Err(io::ErrorKind::NotFound.into());
+        for path in prompt_paths() {
+            created = create_prompt(&path).map(|_| path);
+            if created.is_ok() {
+                break;
+            }
+        }
+        created?
+    };
+    let windows = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
+    std::process::Command::new(PathBuf::from(windows).join("System32").join("notepad.exe"))
+        .arg(path)
+        .spawn()?;
+    Ok(())
 }
 impl Shortcut {
     pub const DEFAULT: Self = Self {
@@ -521,7 +633,7 @@ fn local_settings_can_be_replaced() {
     ));
     let file = dir.join("Settings.json");
     for value in [21u32, 22, 29] {
-        write_local_number(&file, value).unwrap();
+        write_local_file(&file, value).unwrap();
         let bits = fs::read_to_string(&file).unwrap().parse::<u32>().unwrap();
         assert_eq!(Prefs::decode(bits).bits(), value);
     }
@@ -542,6 +654,42 @@ fn renamed_settings_only_fall_back_when_missing() {
             .kind(),
         denied
     );
+}
+#[test]
+fn chat_settings_and_prompt_are_independent_of_recognition() {
+    let dir = PathBuf::from("target").join(format!("dictapet-chat-test-{}", std::process::id()));
+    let file = dir.join("Chat.json");
+    let prompt = dir.join("chat.txt");
+    let default = ChatPrefs::default();
+    assert_eq!(default.active_key(), None);
+    assert_eq!(default.shortcut.unwrap().label(), "Ctrl+Alt+J");
+    for shortcut in [None, Shortcut::new(6, 75), Shortcut::new(0, 113)] {
+        let prefs = ChatPrefs {
+            enabled: true,
+            voice: Voice::Tide,
+            style: "简练而温和".into(),
+            shortcut,
+        };
+        write_local_file(&file, serde_json::to_string(&prefs).unwrap()).unwrap();
+        let saved = ChatPrefs::read(&file).unwrap();
+        assert_eq!(saved, prefs);
+        assert_eq!(saved.active_key(), shortcut);
+    }
+    write_local_file(&file, r#"{"shortcut":{"key":27,"modifiers":0}}"#).unwrap();
+    assert!(ChatPrefs::read(&file).is_err());
+    assert!(read_prompt(&prompt).is_none());
+    create_prompt(&prompt).unwrap();
+    assert_eq!(read_prompt(&prompt).unwrap(), DEFAULT_PROMPT.trim());
+    write_local_file(&prompt, "\u{feff} 简短回答。\n").unwrap();
+    create_prompt(&prompt).unwrap();
+    assert_eq!(read_prompt(&prompt).as_deref(), Some("简短回答。"));
+    for bad in ["  ", "a\0b", &"x".repeat(16_385)] {
+        write_local_file(&prompt, bad).unwrap();
+        assert!(read_prompt(&prompt).is_none());
+    }
+    fs::remove_file(prompt).unwrap();
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 #[test]
 fn preferences_round_trip() {

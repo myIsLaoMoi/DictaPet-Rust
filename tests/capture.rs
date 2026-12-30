@@ -7,6 +7,9 @@ use std::{
 };
 
 fn launch() -> Child {
+    launch_mode(b'R')
+}
+fn launch_mode(mode: u8) -> Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_DictaPet"))
         .creation_flags(0x08000000)
         .arg("--simulate-capture")
@@ -14,11 +17,26 @@ fn launch() -> Child {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(b"R").unwrap();
+    child.stdin.as_mut().unwrap().write_all(&[mode]).unwrap();
     let mut ack = [0];
     child.stdout.as_mut().unwrap().read_exact(&mut ack).unwrap();
     assert_eq!(&ack, b"R");
     child
+}
+#[test]
+fn chat_waits_for_explicit_stop_or_cancellation() {
+    let mut child = launch_mode(b'J');
+    // Longer than the simulated transcription's automatic two-second stop.
+    std::thread::sleep(Duration::from_millis(2300));
+    assert!(child.try_wait().unwrap().is_none());
+    child.stdin.take().unwrap().write_all(b"S").unwrap();
+    let data = child.wait_with_output().unwrap();
+    assert!(data.status.success());
+    assert_eq!(&data.stdout[..5], b"FRIFF");
+    let mut child = launch_mode(b'J');
+    drop(child.stdin.take());
+    let data = child.wait_with_output().unwrap();
+    assert_eq!(data.stdout, b"E");
 }
 #[test]
 fn stop_delivers_wav() {

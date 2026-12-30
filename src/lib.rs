@@ -1,6 +1,7 @@
 //! Robust audio, recognition, persistence, and window primitives for DictaPet.
 #![deny(unsafe_op_in_unsafe_fn)]
 use std::f64::consts::PI;
+pub mod chat;
 pub mod ocr;
 pub const MAX_RECORDING_SECONDS: f64 = 118.0;
 pub const TARGET_RATE: u32 = 16_000;
