@@ -1,5 +1,5 @@
 //! One question, one short answer, one synthesis request.
-use crate::{Error, check_status, client, read_body, request_response, send, validate_key};
+use crate::{Error, check_status, client, read_body, request_response, send, tools, validate_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -16,22 +16,62 @@ pub enum Voice {
     Tide,
 }
 
-fn question_body(question: &str, prompt: &str, style: &str) -> Value {
+fn question_body(question: &str, prompt: &str, style: &str, prefs: tools::Preferences) -> Value {
     let mut system = prompt.trim().to_owned();
     if !style.trim().is_empty() {
         system.push_str("\n回答的风格或性格偏好：");
         system.push_str(style.trim());
     }
-    json!({
+    let music = prefs.allows_music();
+    if music {
+        system.push('\n');
+        system.push_str(include_str!("../prompts/tools.txt").trim());
+    }
+    let mut body = json!({
         "model": "deepseek-flash",
         "thinking": {"type": "disabled"},
-        "max_tokens": 64,
+        "max_tokens": if music { 1024 } else { 64 },
         "stream": false,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": question}
         ]
-    })
+    });
+    if music {
+        body["tools"] = tools::definitions();
+        body["tool_choice"] = json!("auto");
+    }
+    body
+}
+
+pub enum Answer {
+    Text(Reply),
+    Music(Vec<tools::MusicAction>),
+}
+
+impl Answer {
+    fn parse(bytes: &[u8], allowed: bool) -> Result<Self, Error> {
+        let invalid = || Error::InvalidResponse("没有收到完整回答，请重新提问。".into());
+        let result: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let [choice] = result["choices"].as_array().ok_or_else(invalid)?.as_slice() else {
+            return Err(invalid());
+        };
+        let calls = &choice["message"]["tool_calls"];
+        let finish = choice["finish_reason"]
+            .as_str()
+            .filter(|s| matches!(*s, "stop" | "length" | "tool_calls" | "content_filter"))
+            .unwrap_or("other");
+        log::info!(
+            "chat model_response finish={finish} tool_calls={}",
+            calls.as_array().map_or(0, Vec::len)
+        );
+        if choice["finish_reason"] == "tool_calls"
+            || !(calls.is_null() || calls.as_array().is_some_and(Vec::is_empty))
+        {
+            return tools::parse_calls(choice, allowed).map(Self::Music);
+        }
+        Reply::from_choice(choice).map(Self::Text)
+    }
 }
 
 // Only this type can reach synthesis. Never split an overlong answer into more calls.
@@ -43,10 +83,25 @@ impl Reply {
         &self.0
     }
 
+    pub fn feedback(text: &str) -> Self {
+        Self(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .take(REPLY_LIMIT)
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
     fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        match Answer::parse(bytes, false)? {
+            Answer::Text(reply) => Ok(reply),
+            Answer::Music(_) => unreachable!(),
+        }
+    }
+
+    fn from_choice(choice: &Value) -> Result<Self, Error> {
         let invalid = || Error::InvalidResponse("没有收到可朗读的回答，请重新提问。".into());
-        let result: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        let choice = &result["choices"][0];
         let cut = match choice["finish_reason"].as_str() {
             Some("stop") => false,
             Some("length") => true,
@@ -81,17 +136,40 @@ impl Reply {
     }
 }
 
-pub async fn answer(key: &str, question: &str, prompt: &str, style: &str) -> Result<Reply, Error> {
+pub async fn answer(
+    key: &str,
+    question: &str,
+    prompt: &str,
+    style: &str,
+    prefs: tools::Preferences,
+) -> Result<Answer, Error> {
     validate_key(key)?;
     if question.trim().is_empty() {
         return Err(Error::InvalidResponse("没有听清，请再说一次。".into()));
     }
+    let body = question_body(question, prompt, style, prefs);
     let request = client(45)?
         .post("https://api.deepseek.com/chat/completions")
         .bearer_auth(key)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(question_body(question, prompt, style).to_string());
-    Reply::parse(&send(request).await?)
+        .body(body.to_string());
+    log::info!(
+        "chat music_allowed={} custom_prompt={} custom_style={}",
+        prefs.allows_music(),
+        prompt != DEFAULT_PROMPT,
+        !style.trim().is_empty()
+    );
+    let answer = Answer::parse(&send("chat", request).await?, prefs.allows_music())?;
+    match &answer {
+        Answer::Text(_) => log::info!("chat decision=text"),
+        Answer::Music(steps) => {
+            for (index, step) in steps.iter().enumerate() {
+                log::info!("chat model_step={}/{}", index + 1, steps.len());
+                step.log_choice(question);
+            }
+        }
+    }
+    Ok(answer)
 }
 
 pub async fn synthesize(key: &str, reply: &Reply, voice: Voice) -> Result<Vec<i16>, Error> {
@@ -101,7 +179,7 @@ pub async fn synthesize(key: &str, reply: &Reply, voice: Voice) -> Result<Vec<i1
         .bearer_auth(key)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(reply.synthesis_body(voice).to_string());
-    let response = request_response(request).await?;
+    let response = request_response("tts", request).await?;
     check_status(response.status().as_u16())?;
     let content_type = response
         .headers()
@@ -142,6 +220,48 @@ fn decode_pcm(bytes: &[u8]) -> Result<Vec<i16>, Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn music_log_reports_decisions_without_transcripts_or_untrusted_fields() {
+        use std::sync::Mutex;
+        struct Events(Mutex<Vec<String>>);
+        impl log::Log for Events {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                self.0.lock().unwrap().push(record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        static EVENTS: Events = Events(Mutex::new(Vec::new()));
+        log::set_logger(&EVENTS).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+        let call = json!({"type":"function", "id":"private-id", "function":{
+            "name":"play", "arguments":json!({"name":"private-title","singer":"private-singer"}).to_string()
+        }});
+        let mut response = json!({"choices":[{"finish_reason":"tool_calls",
+            "message":{"role":"assistant","tool_calls":[call]}}]});
+        let parse = |value: &Value, allowed| Answer::parse(value.to_string().as_bytes(), allowed);
+        let Answer::Music(action) = parse(&response, true).unwrap() else {
+            panic!()
+        };
+        action[0].log_choice("private-question private-title");
+        assert!(parse(&response, false).is_err());
+        response["choices"][0]["message"]["tool_calls"] = json!([call, call]);
+        assert!(parse(&response, true).is_err());
+        response["choices"][0]["finish_reason"] = json!("private-unknown");
+        response["choices"][0]["message"]["tool_calls"] = json!([call]);
+        assert!(parse(&response, true).is_err());
+        let log = EVENTS.0.lock().unwrap().join("\n");
+        assert!(log.contains(
+            "decision=play name_in_asr=present singer_in_asr=absent album_in_asr=omitted"
+        ));
+        assert!(log.contains("decision=rejected reason=disabled"));
+        assert!(log.contains("decision=rejected reason=invalid_or_duplicate_call_id"));
+        assert!(log.contains("decision=rejected reason=incomplete_call"));
+        assert!(!log.contains("private-"));
+    }
+
     fn reply(reason: &str, text: &str) -> Result<Reply, Error> {
         Reply::parse(
             json!({"choices":[{"finish_reason":reason,"message":{
@@ -153,8 +273,36 @@ mod tests {
     }
 
     #[test]
+    fn sequence_is_only_available_with_both_permissions() {
+        for enabled in [false, true] {
+            for lxmusic in [false, true] {
+                let prefs = tools::Preferences {
+                    enabled,
+                    lxmusic,
+                    ..Default::default()
+                };
+                let body = question_body("先暂停再静音", DEFAULT_PROMPT, "", prefs);
+                let allowed = enabled && lxmusic;
+                assert_eq!(body.get("tools").is_some(), allowed);
+                assert_eq!(body.get("tool_choice").is_some(), allowed);
+                assert_eq!(
+                    body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("sequence"),
+                    allowed
+                );
+                assert_eq!(body["max_tokens"], if allowed { 1024 } else { 64 });
+                if allowed {
+                    assert_eq!(body["tools"], tools::definitions());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn style_only_goes_to_chat_and_voice_only_to_synthesis() {
-        let body = question_body("早上好", DEFAULT_PROMPT, "有点幽默");
+        let body = question_body("早上好", DEFAULT_PROMPT, "有点幽默", Default::default());
         assert_eq!(body["messages"].as_array().unwrap().len(), 2);
         assert_eq!(body["messages"][1]["content"], "早上好");
         assert!(
@@ -166,7 +314,7 @@ mod tests {
         assert_eq!(body["max_tokens"], 64);
         assert_eq!(body["thinking"]["type"], "disabled");
         assert_eq!(
-            question_body("问题", "自定义提示词", "  ")["messages"][0]["content"],
+            question_body("问题", "自定义提示词", "  ", Default::default())["messages"][0]["content"],
             "自定义提示词"
         );
         let answer = reply("stop", "**早安！**").unwrap();

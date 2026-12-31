@@ -53,6 +53,9 @@ fn settings_files(location: &SettingsLocation, name: &str) -> impl Iterator<Item
         .into_iter()
         .flatten()
 }
+pub fn log_dirs() -> impl Iterator<Item = PathBuf> {
+    settings_files(&CURRENT, "Settings").map(|path| path.with_file_name("logs"))
+}
 fn read_number<T: FromRegValue + std::str::FromStr>(name: &str) -> io::Result<T> {
     fallback_if_missing(read_at(&CURRENT, name), || read_at(&LEGACY, name))
 }
@@ -164,6 +167,7 @@ pub struct ChatPrefs {
     pub shortcut: Option<Shortcut>,
     pub voice: Voice,
     pub style: String,
+    pub tools: dictapet_rust::tools::Preferences,
 }
 impl Default for ChatPrefs {
     fn default() -> Self {
@@ -172,6 +176,7 @@ impl Default for ChatPrefs {
             shortcut: Shortcut::new(3, b'J' as u32),
             voice: Voice::Stella,
             style: String::new(),
+            tools: Default::default(),
         }
     }
 }
@@ -200,7 +205,16 @@ impl ChatPrefs {
     pub fn load() -> Self {
         settings_files(&CURRENT, "Chat")
             .find(|p| p.exists())
-            .and_then(|p| Self::read(&p).ok())
+            .and_then(|p| {
+                Self::read(&p)
+                    .inspect_err(|e| {
+                        log::warn!(
+                            "settings chat_load_failed using_defaults kind={:?}",
+                            e.kind()
+                        )
+                    })
+                    .ok()
+            })
             .unwrap_or_default()
     }
 
@@ -234,7 +248,13 @@ fn read_prompt(path: &std::path::Path) -> Option<String> {
 pub fn chat_prompt() -> String {
     prompt_paths()
         .find(|p| p.exists())
-        .and_then(|p| read_prompt(&p))
+        .and_then(|p| {
+            let prompt = read_prompt(&p);
+            if prompt.is_none() {
+                log::warn!("prompt invalid using_default");
+            }
+            prompt
+        })
         .unwrap_or_else(|| DEFAULT_PROMPT.into())
 }
 fn create_prompt(path: &std::path::Path) -> io::Result<()> {
@@ -383,6 +403,11 @@ impl Prefs {
     }
     pub fn load() -> Self {
         read_number("Settings")
+            .inspect_err(|e| {
+                if e.kind() != io::ErrorKind::NotFound {
+                    log::warn!("settings load_failed using_defaults kind={:?}", e.kind());
+                }
+            })
             .map(Self::decode)
             .unwrap_or_default()
     }
@@ -395,7 +420,9 @@ pub fn position() -> Option<(i32, i32)> {
     Some(((p >> 32) as i32, p as i32))
 }
 pub fn save_position(x: i32, y: i32) {
-    let _ = write_number("Position", ((x as u64) << 32) | (y as u32 as u64));
+    if let Err(e) = write_number("Position", ((x as u64) << 32) | (y as u32 as u64)) {
+        log::warn!("settings position_save_failed kind={:?}", e.kind());
+    }
 }
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Key {
@@ -669,6 +696,7 @@ fn chat_settings_and_prompt_are_independent_of_recognition() {
             voice: Voice::Tide,
             style: "简练而温和".into(),
             shortcut,
+            ..Default::default()
         };
         write_local_file(&file, serde_json::to_string(&prefs).unwrap()).unwrap();
         let saved = ChatPrefs::read(&file).unwrap();

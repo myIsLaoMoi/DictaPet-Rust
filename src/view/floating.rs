@@ -12,6 +12,7 @@ pub enum Pet {
     Recording,
     Question,
     Thinking,
+    Music(usize, usize, &'static str),
     Synthesizing,
     Speaking,
     Answered,
@@ -168,6 +169,7 @@ impl Pet {
                 0x8796ff,
             );
         }
+        let step_label;
         let (w, start, end, label) = match self {
             Self::Idle => (112, 0x306df4, 0x6446ed, "点击说话"),
             Self::Opening => (
@@ -189,6 +191,14 @@ impl Pet {
             Self::Processing => (124, 0x6650e9, 0x8a3ed5, "正在识别"),
             Self::Question => (158, 0xe54365, 0xcc2b56, "提问中"),
             Self::Thinking => (124, 0x6650e9, 0x8a3ed5, "正在思考"),
+            Self::Music(index, total, action) => {
+                step_label = if total > 1 {
+                    format!("{index}/{total}  {action}")
+                } else {
+                    format!("洛雪 · {action}")
+                };
+                (158, 0x6650e9, 0x8a3ed5, step_label.as_str())
+            }
             Self::Synthesizing => (124, 0x6650e9, 0x8a3ed5, "合成语音"),
             Self::Speaking => (
                 124,
@@ -251,6 +261,7 @@ impl Pet {
             Self::Opening
             | Self::Processing
             | Self::Thinking
+            | Self::Music(..)
             | Self::Synthesizing
             | Self::Speaking => {
                 for i in 0..3 {
@@ -273,6 +284,7 @@ impl Pet {
 pub enum ChatStage {
     Question,
     Thinking,
+    Music(usize, usize, &'static str),
     Synthesizing,
     Speaking,
     Answered,

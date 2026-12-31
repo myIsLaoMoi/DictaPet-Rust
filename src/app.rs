@@ -2,7 +2,7 @@
 //! enqueue commands; window state changes happen back in the message loop.
 use crate::snip;
 use crate::{
-    autostart,
+    autostart, diagnostics,
     dock::{Dock, Edge},
     draw::*,
     motion::{Motion, POPUP_MS, TRANSITION_MS, popup_frame},
@@ -10,14 +10,15 @@ use crate::{
     store::{self, ChatPrefs, CopyRecord, Key, Kind, Prefs, Shortcut},
     view::{
         Action::{self, *},
-        Artwork, Auth, Bubble, Button, ChatStage, ENTRY_RECT, Feedback, Layout, Pet, STYLE_RECT,
-        TranslationView, View,
+        Artwork, Auth, Bubble, Button, ChatStage, ENTRY_RECT, Feedback, Layout, PORT_RECT, Page,
+        Pet, STYLE_RECT, TranslationView, View,
     },
 };
 use dictapet_rust::{
     Error, Language,
     chat::Voice,
     ocr::{self, Recognition, Source},
+    tools::Recording,
 };
 use std::{
     cell::RefCell,
@@ -44,6 +45,7 @@ const EDITOR_CHANGED: u32 = WM_APP + 8;
 const CAPTURE_LOST: u32 = WM_APP + 9;
 const RESIZE_DOCUMENT: u32 = WM_APP + 10;
 const STYLE_CHANGED: u32 = WM_APP + 11;
+const PORT_CHANGED: u32 = WM_APP + 12;
 const HOTKEY: i32 = 87;
 const CHAT_HOTKEY: i32 = 88;
 const MOTION_TIMER: usize = 3;
@@ -51,6 +53,7 @@ const POPUP_TIMER: usize = 4;
 const SWITCH_TIMER: usize = 2;
 const KEY_INPUT: i32 = 2;
 const STYLE_INPUT: i32 = 3;
+const PORT_INPUT: i32 = 4;
 const FAILURE: &str = "无法创建窗口或加载界面资源，请关闭其他程序后重试。";
 type Result<T> = std::result::Result<T, &'static str>;
 struct Frame {
@@ -370,7 +373,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let dc = w as HDC;
                 SetTextColor(dc, NAVY.swap_bytes() >> 8);
-                if l != 0 && matches!(GetDlgCtrlID(l as HWND), KEY_INPUT | STYLE_INPUT) {
+                if l != 0
+                    && matches!(
+                        GetDlgCtrlID(l as HWND),
+                        KEY_INPUT | STYLE_INPUT | PORT_INPUT
+                    )
+                {
                     let color = 0xf8faff_u32.swap_bytes() >> 8;
                     SetBkColor(dc, color);
                     SetDCBrushColor(dc, color);
@@ -388,6 +396,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_COMMAND if w & 0xffff == KEY_INPUT as usize && w >> 16 == EN_CHANGE as usize => {
                 PostMessageW(h, ENTRY_CHANGED, 0, 0);
+                0
+            }
+            WM_COMMAND if w & 0xffff == PORT_INPUT as usize && w >> 16 == EN_CHANGE as usize => {
+                PostMessageW(h, PORT_CHANGED, 0, 0);
                 0
             }
             WM_COMMAND if w & 0xffff == STYLE_INPUT as usize && w >> 16 == EN_CHANGE as usize => {
@@ -487,6 +499,7 @@ fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, id: i32) -> Result<HWND> {
         let style = match id {
             KEY_INPUT => (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
             STYLE_INPUT => ES_AUTOHSCROLL as u32,
+            PORT_INPUT => (ES_AUTOHSCROLL | ES_NUMBER) as u32,
             _ => (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
         };
         let e = CreateWindowExW(
@@ -513,6 +526,7 @@ fn edit(parent: HWND, b: Box2, k: f32, font: HFONT, id: i32) -> Result<HWND> {
             match id {
                 KEY_INPUT => 1281,
                 STYLE_INPUT => 160,
+                PORT_INPUT => 6,
                 _ => ocr::EDIT_LIMIT,
             },
             0,
@@ -590,7 +604,7 @@ struct Request<T> {
 }
 impl<T: Send + 'static> Request<T> {
     fn start(
-        name: &str,
+        name: &'static str,
         task: impl Future<Output = std::result::Result<T, Error>> + Send + 'static,
     ) -> std::io::Result<Self> {
         let (tx, result) = mpsc::channel();
@@ -598,19 +612,28 @@ impl<T: Send + 'static> Request<T> {
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                diagnostics::start_task();
+                log::info!("request start worker={name}");
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 else {
+                    log::error!("request runtime_failed worker={name}");
                     return;
                 };
                 rt.block_on(async {
                     tokio::select! {biased;
-                        _=abort=>{},
-                        reply=task=>{let _=tx.send(reply);}
+                        _ = abort => log::info!("request cancelled worker={name}"),
+                        reply = task => {
+                            match &reply {
+                                Ok(_) => log::info!("request completed worker={name}"),
+                                Err(e) => log::warn!("request failed worker={name} reason={}", e.category()),
+                            }
+                            let _ = tx.send(reply);
+                        }
                     }
                 });
-            })?;
+            }).inspect_err(|e| log::error!("request spawn_failed worker={name} kind={:?}", e.kind()))?;
         Ok(Self {
             result,
             _cancel: cancel,
@@ -704,6 +727,7 @@ impl Translation {
         let target = self.language;
         self.warning = None;
         let task = async move {
+            log::info!("translate target={} demo={demo}", target.name());
             if demo {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 return Ok(format!("【离线演示 · {}】\r\n{source}", target.name()));
@@ -861,6 +885,7 @@ struct App {
     bubble: HWND,
     entry: HWND,
     style: HWND,
+    port: HWND,
     editor: HWND,
     font: HFONT,
     k: f32,
@@ -873,6 +898,7 @@ struct App {
     v: View,
     prefs: Prefs,
     chat_prefs: ChatPrefs,
+    trace_next_chat: bool,
     chat: Option<ChatStage>,
     chat_hotkey: bool,
     demo: bool,
@@ -940,6 +966,7 @@ impl App {
             let font = font(px(16, k), false);
             let entry = edit(home, ENTRY_RECT, k, font, KEY_INPUT)?;
             let style = edit(home, STYLE_RECT, k, font, STYLE_INPUT)?;
+            let port = edit(home, PORT_RECT, k, font, PORT_INPUT)?;
             let editor = edit(bubble, [29, 61, 380, 48], k, font, 1)?;
             let doc = CreateWindowExW(
                 WS_EX_APPWINDOW,
@@ -975,6 +1002,7 @@ impl App {
                 bubble,
                 entry,
                 style,
+                port,
                 editor,
                 font,
                 k,
@@ -995,6 +1023,7 @@ impl App {
                     ChatPrefs::load()
                 },
                 chat: None,
+                trace_next_chat: false,
                 chat_hotkey: false,
                 demo,
                 autostart: autostart_requested && !demo,
@@ -1065,7 +1094,9 @@ impl App {
         self.v.key = Key::Pending;
         self.keys = Some(rx);
         let _ = std::thread::Builder::new().spawn(move || {
-            let _ = send.send(Key::check());
+            let source = Key::check();
+            log::info!("credential source={source:?}");
+            let _ = send.send(source);
         });
         self.timer();
     }
@@ -1079,8 +1110,9 @@ impl App {
         );
         render(self.home, ui, self.k, reset)?;
         if reset {
-            show(self.entry, self.v.settings && !self.v.chat_tab);
-            show(self.style, self.v.settings && self.v.chat_tab);
+            show(self.entry, self.v.settings && self.v.page == Page::General);
+            show(self.style, self.v.settings && self.v.page == Page::Chat);
+            show(self.port, self.v.settings && self.v.page == Page::Tools);
         }
         Ok(())
     }
@@ -1110,6 +1142,7 @@ impl App {
         if let Some(record) = self.clipboard.take()
             && !record.clear(self.home)
         {
+            log::warn!("clipboard clear_failed");
             self.clipboard = Some(record);
             self.v.notice = "剪贴板正在使用中，未能清理自动复制的内容。".into()
         }
@@ -1117,9 +1150,9 @@ impl App {
     fn cancel(&mut self) {
         self.stop_slide();
         self.stop_probe();
-        let audio = self.job.take();
-        let ocr = self.ocr.take();
-        if audio.is_some() || ocr.is_some() {
+        let audio = self.job.take().is_some();
+        let ocr = self.ocr.take().is_some();
+        if audio || ocr {
             self.v.notice = "已取消本次任务，后续结果将被丢弃。".into()
         }
         self.begin = None;
@@ -1128,19 +1161,22 @@ impl App {
         self.dismiss();
     }
     fn launcher(&mut self, settings: bool) -> Result<()> {
+        log::info!("launcher settings={settings}");
         self.release_key();
         self.v.record_key = false;
         self.cancel();
         self.stop_motion();
         self.v.settings = settings;
-        self.v.chat_tab = false;
+        self.v.page = Page::General;
         self.v.chat = self.chat_prefs.clone();
         set_text(self.style, &self.v.chat.style);
+        set_text(self.port, &self.v.chat.tools.port.to_string());
         self.v.focused = false;
         if settings && !self.demo {
             match autostart::enabled() {
                 Ok(enabled) => self.prefs.autostart = enabled,
                 Err(e) => {
+                    log::warn!("autostart read_failed kind={:?}", e.kind());
                     self.v.notice =
                         format!("无法确认开机自启动状态（{}）。", store::short_error(&e))
                 }
@@ -1194,6 +1230,14 @@ impl App {
                 .active_key()
                 .is_some_and(|s| self.register(CHAT_HOTKEY, s));
         }
+        log::info!(
+            "pet awake chat_enabled={} chat_hotkey={} ocr_hotkey={} tools={} lxmusic={}",
+            self.chat_prefs.enabled,
+            self.chat_hotkey,
+            self.hotkey,
+            self.chat_prefs.tools.enabled,
+            self.chat_prefs.tools.lxmusic
+        );
         self.v.running = true;
         self.v.notice.clear();
         self.v.settings = false;
@@ -1329,6 +1373,7 @@ impl App {
                 ChatStage::Question if self.begin.is_none() => Pet::Opening,
                 ChatStage::Question => Pet::Question,
                 ChatStage::Thinking => Pet::Thinking,
+                ChatStage::Music(i, n, label) => Pet::Music(i, n, label),
                 ChatStage::Synthesizing => Pet::Synthesizing,
                 ChatStage::Speaking => Pet::Speaking,
                 ChatStage::Answered | ChatStage::NoAudio(_) => Pet::Answered,
@@ -1583,7 +1628,11 @@ impl App {
                 self.result_view(false)?;
                 return self.paint_pet();
             }
-            self.chat = Some(ChatStage::Failed);
+            self.chat = Some(if result.is_ok() {
+                ChatStage::Answered
+            } else {
+                ChatStage::Failed
+            });
         }
         self.feedback = match &result {
             Err(_) if self.v.auth == Auth::Rejected => Feedback::Rejected,
@@ -1599,9 +1648,11 @@ impl App {
             && !self.truncated
         {
             if let Some(rec) = CopyRecord::write(self.home, &msg) {
+                log::info!("clipboard auto_copy ok");
                 self.feedback = Feedback::Automatic;
                 self.clipboard = self.prefs.erase.then_some(rec)
             } else {
+                log::warn!("clipboard auto_copy failed");
                 self.feedback = Feedback::Failed;
             }
         }
@@ -1672,15 +1723,24 @@ impl App {
             || self.drag.is_some()
             || (self.job.is_some() && self.chat.is_none())
         {
+            log::info!(
+                "chat ignored enabled={} awake={} dragging={} busy={}",
+                self.chat_prefs.enabled,
+                self.motion.is_some(),
+                self.drag.is_some(),
+                self.job.is_some()
+            );
             return Ok(());
         }
         self.record(true)
     }
     fn record(&mut self, chat: bool) -> Result<()> {
         if self.v.auth == Auth::Rejected && self.job.is_none() {
+            log::warn!("recording blocked reason=auth_rejected");
             return self.launcher(true);
         }
         if self.processing {
+            log::info!("recording ignored reason=processing");
             return Ok(());
         }
         if !chat && self.placement.is_some() && self.feedback == Feedback::OcrError {
@@ -1696,9 +1756,13 @@ impl App {
             self.dismiss();
             self.started = Instant::now();
             self.chat = chat.then_some(ChatStage::Question);
-            match Job::start(self.demo, chat.then(|| self.chat_prefs.clone())) {
+            let trace = chat && std::mem::take(&mut self.trace_next_chat);
+            match Job::start(self.demo, chat, self.chat_prefs.clone(), trace) {
                 Ok(job) => self.job = Some(job),
-                Err(_) => return self.finish(Err("录音任务启动失败，请重试。".into())),
+                Err(e) => {
+                    log::error!("recording spawn_failed kind={:?}", e.kind());
+                    return self.finish(Err("录音任务启动失败，请重试。".into()));
+                }
             }
             self.timer();
         }
@@ -1768,6 +1832,14 @@ impl App {
             };
             if let Some(result) = done {
                 self.stop_probe();
+                if self.v.page == Page::Tools {
+                    self.v.good = result.is_ok();
+                    self.v.notice = match result {
+                        Ok(()) => "洛雪已连接，已检测到点歌和搜索协议。".into(),
+                        Err(e) => e.user_message().into(),
+                    };
+                    return self.refresh(false);
+                }
                 let status = if self.v.editing {
                     &mut self.v.draft_auth
                 } else {
@@ -1849,6 +1921,7 @@ impl App {
                     self.processing = true;
                 }
                 Ok(Event::Thinking) => self.chat = Some(ChatStage::Thinking),
+                Ok(Event::Music(i, n, label)) => self.chat = Some(ChatStage::Music(i, n, label)),
                 Ok(Event::Answer(reply)) => {
                     self.chat = Some(ChatStage::Synthesizing);
                     self.feedback = Feedback::Ready;
@@ -1863,6 +1936,7 @@ impl App {
                 }
                 Ok(Event::Done(result)) => return self.finish(result),
                 Err(TryRecvError::Disconnected) => {
+                    log::error!("session disconnected");
                     return self.finish(Err("任务意外结束，请重试。".into()));
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1881,6 +1955,35 @@ impl App {
         self.probe = None;
         self.v.testing = false;
         self.timer();
+    }
+    fn music_port(&self) -> Result<std::num::NonZeroU16> {
+        let raw = text(self.port);
+        raw.parse()
+            .ok()
+            .filter(|_| raw.len() <= 5 && raw.bytes().all(|c| c.is_ascii_digit()))
+            .ok_or("请在工具中心输入 1 至 65535 之间的端口号。")
+    }
+    fn check_music(&mut self) -> Result<()> {
+        if self.probe.is_some() {
+            return Ok(());
+        }
+        self.v.good = false;
+        self.v.notice = match self.music_port().and_then(|port| {
+            if self.demo {
+                return Err("离线演示不会访问洛雪音乐。");
+            }
+            Request::start("dictapet-lx-probe", crate::lxmusic::probe(port))
+                .map_err(|_| "无法启动连接检查，请稍后重试。")
+        }) {
+            Ok(probe) => {
+                self.probe = Some(probe);
+                self.v.testing = true;
+                self.timer();
+                "正在读取洛雪播放状态…".into()
+            }
+            Err(message) => message.into(),
+        };
+        self.refresh(false)
     }
     fn test_key(&mut self) -> Result<()> {
         if self.probe.is_some() {
@@ -1938,7 +2041,16 @@ impl App {
         self.refresh(false)
     }
     fn register(&self, id: i32, s: Shortcut) -> bool {
-        unsafe { RegisterHotKey(self.pet, id, s.modifiers | MOD_NOREPEAT, s.key) != 0 }
+        let registered =
+            unsafe { RegisterHotKey(self.pet, id, s.modifiers | MOD_NOREPEAT, s.key) != 0 };
+        if !registered {
+            let code = unsafe { GetLastError() };
+            log::warn!(
+                "hotkey registration_failed chat={} code={code}",
+                id == CHAT_HOTKEY
+            );
+        }
+        registered
     }
     fn release_key(&mut self) {
         if self.chat_hotkey {
@@ -1969,7 +2081,7 @@ impl App {
             | ((down(VK_SHIFT) as u32) * MOD_SHIFT);
         self.v.notice = if let Some(s) = Shortcut::new(modifiers, key as u32) {
             self.v.record_key = false;
-            if self.v.chat_tab {
+            if self.v.page == Page::Chat {
                 self.v.chat.shortcut = Some(s);
             } else {
                 self.v.draft.shortcut = Some(s);
@@ -1993,6 +2105,7 @@ impl App {
             return self.launcher(true);
         }
         self.end_popup();
+        log::info!("ocr selecting kind={kind:?}");
         let source = match kind {
             Kind::Speech => return Ok(()),
             Kind::Screenshot => {
@@ -2009,8 +2122,12 @@ impl App {
         };
         let source = match source {
             Ok(Some(input)) => input,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                log::info!("ocr selection_cancelled");
+                return Ok(());
+            }
             Err(e) => {
+                log::warn!("ocr selection_failed kind={kind:?} reason={e}");
                 unsafe {
                     MessageBoxW(
                         self.pet,
@@ -2059,8 +2176,17 @@ impl App {
         self.v.good = false;
         self.stop_probe();
         self.v.chat.style = text(self.style).trim().to_owned();
+        match self.music_port() {
+            Ok(port) => self.v.chat.tools.port = port,
+            Err(message) => {
+                log::warn!("settings invalid_port");
+                self.v.notice = message.into();
+                return self.refresh(false);
+            }
+        }
         let chat_key = self.v.chat.active_key();
         if chat_key.is_some() && chat_key == self.v.draft.shortcut {
+            log::warn!("settings duplicate_shortcut");
             self.v.notice = "聊天与识别快捷键重复，请更换或清空其中一个。".into();
             return self.refresh(false);
         }
@@ -2091,18 +2217,29 @@ impl App {
             self.prefs.translation = self.v.draft.translation;
             self.prefs.language = self.v.draft.language;
             self.v.notice =
-                warning.unwrap_or_else(|| "快捷键、语音聊天与识别选项仅本次演示有效。".into());
+                warning.unwrap_or_else(|| "设置仅本次演示有效，演示不会访问洛雪。".into());
             return self.refresh(false);
         }
         if self.v.chat != self.chat_prefs {
             if let Err(e) = self.v.chat.save() {
+                log::warn!("settings chat_save_failed kind={:?}", e.kind());
                 self.v.notice = format!(
-                    "聊天偏好保存失败（{}），请检查文件权限。",
+                    "聊天和工具偏好保存失败（{}），请检查文件权限。",
                     store::short_error(&e)
                 );
                 return self.refresh(false);
             }
             self.chat_prefs = self.v.chat.clone();
+            if !self.chat_prefs.enabled || !self.chat_prefs.tools.allows_music() {
+                self.trace_next_chat = false;
+            }
+            log::info!(
+                "settings chat={} tools={} lxmusic={} recording={:?}",
+                self.chat_prefs.enabled,
+                self.chat_prefs.tools.enabled,
+                self.chat_prefs.tools.lxmusic,
+                self.chat_prefs.tools.recording
+            );
         }
         self.keys = None;
         self.timer();
@@ -2188,6 +2325,17 @@ impl App {
             self.v.running = false;
         }
         let prefs_ok = prefs_result.is_ok() && autostart_result.is_ok();
+        let level = if key_ok && prefs_ok {
+            log::Level::Info
+        } else {
+            log::Level::Warn
+        };
+        log::log!(
+            level,
+            "settings save credential_ok={key_ok} preferences_ok={} autostart_ok={}",
+            prefs_result.is_ok(),
+            autostart_result.is_ok()
+        );
         self.v.good =
             key_ok && prefs_ok && self.v.auth != Auth::Rejected && (clear || self.v.key.ready());
         self.v.notice = match (prefs_result, autostart_result) {
@@ -2217,10 +2365,14 @@ impl App {
     fn do_action(&mut self, id: Action) -> Result<()> {
         self.v.record_key = false;
         match id {
-            GeneralTab | ChatTab => {
+            GeneralTab | ChatTab | ToolsTab => {
                 self.stop_slide();
                 self.stop_probe();
-                self.v.chat_tab = id == ChatTab;
+                self.v.page = match id {
+                    ChatTab => Page::Chat,
+                    ToolsTab => Page::Tools,
+                    _ => Page::General,
+                };
                 self.v.notice.clear();
                 self.hover = None;
                 self.refresh(true)?;
@@ -2230,6 +2382,14 @@ impl App {
                 return Ok(());
             }
             EnableChat => self.v.chat.enabled ^= true,
+            EnableTools => self.v.chat.tools.enabled ^= true,
+            EnableMusic => self.v.chat.tools.lxmusic ^= true,
+            LaunchMusic => self.v.chat.tools.auto_launch ^= true,
+            SpeakMusic => self.v.chat.tools.speak ^= true,
+            CheckMusic => return self.check_music(),
+            RecordIgnore => self.v.chat.tools.recording = Recording::Ignore,
+            RecordLower => self.v.chat.tools.recording = Recording::Lower,
+            RecordPause => self.v.chat.tools.recording = Recording::Pause,
             Stella => self.v.chat.voice = Voice::Stella,
             Tide => self.v.chat.voice = Voice::Tide,
             StylePreset => {
@@ -2246,6 +2406,7 @@ impl App {
                 self.v.notice = if self.demo {
                     "离线演示不会创建提示词文件。".into()
                 } else if let Err(e) = store::edit_prompt() {
+                    log::warn!("prompt open_failed kind={:?}", e.kind());
                     format!("无法打开提示词（{}）。", store::short_error(&e))
                 } else {
                     self.v.good = true;
@@ -2263,7 +2424,7 @@ impl App {
                 }
                 return self.refresh(false);
             }
-            ClearKey if self.v.chat_tab => self.v.chat.shortcut = None,
+            ClearKey if self.v.page == Page::Chat => self.v.chat.shortcut = None,
             ClearKey => self.v.draft.shortcut = None,
             AutoKind | TranslateKind | ShortcutTarget => {
                 self.stop_slide();
@@ -2288,10 +2449,14 @@ impl App {
                     if let Some(path) = path {
                         std::fs::write(path, text(self.editor))
                             .map_err(|_| "导出失败，请检查文件路径及写入权限。")?;
+                        log::info!("document exported");
+                    } else {
+                        log::info!("document export_cancelled");
                     }
                     Ok(())
                 });
                 if let Err(e) = result {
+                    log::warn!("document export_failed");
                     unsafe {
                         MessageBoxW(
                             self.bubble,
@@ -2410,13 +2575,22 @@ impl App {
                 } else {
                     Feedback::Failed
                 };
+                log::info!("clipboard manual_copy result={:?}", self.feedback);
                 return self.result_view(false);
             }
         }
         self.v.notice.clear();
         if matches!(
             id,
-            Pin | Autostart | Auto | Erase | EnableTranslation | EnableChat
+            Pin | Autostart
+                | Auto
+                | Erase
+                | EnableTranslation
+                | EnableChat
+                | EnableTools
+                | EnableMusic
+                | LaunchMusic
+                | SpeakMusic
         ) {
             // The visual transition must never reschedule the audio or connection poll.
             if unsafe { SetTimer(self.home, SWITCH_TIMER, 16, None) } != 0 {
@@ -2488,9 +2662,25 @@ impl App {
                     },
                 ),
                 (3, "收起桌宠"),
+                (9, "打开日志文件夹"),
+                (
+                    10,
+                    if self.trace_next_chat {
+                        "取消下次聊天详细日志"
+                    } else {
+                        "仅记录下次聊天详情…"
+                    },
+                ),
                 (4, "退出 DictaPet"),
             ] {
                 if id == 8 && !self.chat_prefs.enabled {
+                    continue;
+                }
+                if id == 10
+                    && (self.demo
+                        || !self.chat_prefs.enabled
+                        || !self.chat_prefs.tools.allows_music())
+                {
                     continue;
                 }
                 if id == 1 || id == 4 {
@@ -2527,6 +2717,26 @@ impl App {
                 1 => self.launcher(false),
                 2 => self.launcher(true),
                 3 => self.do_action(Hide),
+                10 => {
+                    self.trace_next_chat = !self.trace_next_chat && MessageBoxW(
+                        self.pet,
+                        wide("下一次语音聊天的识别原文和音乐指令参数会写入本机日志，可能包含私人内容。记录一次后自动关闭，已写入的内容会保留到日志轮换或手动删除。是否开启？").as_ptr(),
+                        wide("DictaPet · 单次详细日志").as_ptr(),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    ) == IDYES;
+                    Ok(())
+                }
+                9 => {
+                    if !diagnostics::open_folder(self.pet) {
+                        MessageBoxW(
+                            self.pet,
+                            wide("无法打开日志文件夹，请检查本机目录权限。").as_ptr(),
+                            wide("DictaPet").as_ptr(),
+                            MB_ICONWARNING,
+                        );
+                    }
+                    Ok(())
+                }
                 4 => {
                     PostQuitMessage(0);
                     Ok(())
@@ -2706,7 +2916,13 @@ impl App {
                     self.v.focused = GetFocus() == self.entry;
                     self.refresh(false)?;
                 }
-                STYLE_CHANGED if h == self.home && self.v.chat_tab => {
+                PORT_CHANGED if h == self.home && self.v.page == Page::Tools => {
+                    self.stop_probe();
+                    self.v.good = false;
+                    self.v.notice.clear();
+                    self.refresh(false)?;
+                }
+                STYLE_CHANGED if h == self.home && self.v.page == Page::Chat => {
                     self.v.good = false;
                     self.v.notice.clear();
                     self.refresh(false)?;
@@ -2826,7 +3042,7 @@ impl App {
                         }
                     } else if key == VK_RETURN && h != self.editor {
                         if m.lParam & (1 << 30) == 0 {
-                            if h == self.entry || h == self.style {
+                            if h == self.entry || h == self.style || h == self.port {
                                 self.save()?
                             } else if let Some(id) = action(root, GetDlgCtrlID(h) as _) {
                                 self.do_action(id)?
@@ -2845,7 +3061,10 @@ impl App {
                         }
                     } else if key == 65
                         && GetKeyState(VK_CONTROL as i32) < 0
-                        && (h == self.entry || h == self.editor || h == self.style)
+                        && (h == self.entry
+                            || h == self.editor
+                            || h == self.style
+                            || h == self.port)
                     {
                         SendMessageW(h, EM_SETSEL, 0, -1);
                     } else {
@@ -2863,6 +3082,7 @@ impl Drop for App {
         self.release_key();
         self.stop_motion();
         self.cancel();
+        Job::wait_for_restore();
         unsafe {
             for h in [self.bubble, self.other_pane.0, self.pet, self.home] {
                 DestroyWindow(h);
@@ -2898,6 +3118,7 @@ pub fn run(demo: bool, autostart_requested: bool) -> Result<()> {
             return Err("无法初始化单实例保护。");
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            log::info!("another_instance active");
             if autostart_requested && !demo {
                 return Ok(());
             }
@@ -2936,6 +3157,7 @@ pub fn run(demo: bool, autostart_requested: bool) -> Result<()> {
             return Err(FAILURE);
         }
         let mut app = App::create(&class, demo, autostart_requested)?;
+        log::info!("windows ready");
         let mut m = MSG::default();
         loop {
             match GetMessageW(&mut m, null_mut(), 0, 0) {
@@ -3336,6 +3558,7 @@ mod tests {
                 Pet::Opening,
                 Pet::Recording,
                 Pet::Processing,
+                Pet::Music(3, 6, "取消收藏"),
                 Pet::TextTranslation,
                 Pet::Complete,
                 Pet::Retry,
@@ -3399,6 +3622,7 @@ mod tests {
                 Pet::Opening,
                 Pet::Recording,
                 Pet::Processing,
+                Pet::Music(3, 6, "取消收藏"),
                 Pet::TextTranslation,
                 Pet::Complete,
                 Pet::Retry,
@@ -3416,7 +3640,11 @@ mod tests {
                     .finish()
                     .unwrap();
                 if k == 1. || k == 1.5 {
-                    frame.export(&format!("target/pet-{state:?}-{k}.png"));
+                    let name = match state {
+                        Pet::Music(..) => "Music".to_owned(),
+                        _ => format!("{state:?}"),
+                    };
+                    frame.export(&format!("target/pet-{name}-{k}.png"));
                 }
             }
         }
@@ -3465,11 +3693,12 @@ mod tests {
             x + w <= a || a + c <= x || y + h <= b || b + d <= y
         }
         let portrait = image(include_bytes!("../assets/portrait.png")).unwrap();
-        for (settings, translation, chat_tab) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
+        for (settings, translation, page) in [
+            (false, false, Page::General),
+            (true, false, Page::General),
+            (true, true, Page::General),
+            (true, false, Page::Chat),
+            (true, false, Page::Tools),
         ] {
             let background = if settings {
                 include_bytes!("../assets/settings.png").as_slice()
@@ -3478,7 +3707,7 @@ mod tests {
             };
             let state = View {
                 settings,
-                chat_tab,
+                page,
                 chat: ChatPrefs {
                     enabled: true,
                     ..Default::default()
@@ -3506,9 +3735,11 @@ mod tests {
                 let mut rects = vec![];
                 assert_eq!(
                     layout.buttons.iter().any(|btn| btn.0 == ChooseLanguage),
-                    settings && !chat_tab
+                    settings && page == Page::General
                 );
-                if chat_tab {
+                if page == Page::Tools {
+                    rects.push(scale(PORT_RECT));
+                } else if page == Page::Chat {
                     for id in [
                         EnableChat,
                         RecordKey,
@@ -3544,7 +3775,13 @@ mod tests {
                     rects.push(rect);
                 }
                 let frame = layout.paint.finish().unwrap();
-                if chat_tab {
+                if page == Page::Tools {
+                    if k == 1. {
+                        frame.export("target/tools-settings.png")
+                    }
+                    continue;
+                }
+                if page == Page::Chat {
                     if k == 1. {
                         frame.export("target/chat-settings.png")
                     }

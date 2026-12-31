@@ -99,10 +99,17 @@ fn request(key: &str, file: Part) -> Result<reqwest::RequestBuilder, Error> {
 
 pub async fn recognize(key: &str, source: Source) -> Result<Recognition, Error> {
     validate_key(key)?;
+    log::info!(
+        "ocr preparing source={}",
+        match &source {
+            Source::Region(_) => "screenshot",
+            Source::File(_) => "file",
+        }
+    );
     let file = source.into_part()?;
     // Allow cancellation after a large read/PNG encode, before network I/O.
     tokio::task::yield_now().await;
-    let response = request_response(request(key, file)?).await?;
+    let response = request_response("ocr", request(key, file)?).await?;
     let status = response.status().as_u16();
     match status {
         408 => return Err(Error::Ocr("上传超时，请检查网络或选择较小的文件。")),
@@ -192,6 +199,7 @@ fn parse(status: u16, bytes: &[u8]) -> Result<Recognition, Error> {
     if text.encode_utf16().count() + text.matches('\n').count() > EDIT_LIMIT {
         return Err(Error::Ocr("结果太长，无法完整显示，请将文档拆分后再识别。"));
     }
+    log::info!("ocr recognized pages={} truncated={truncated}", pages.len());
     Ok(Recognition { text, truncated })
 }
 

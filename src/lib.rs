@@ -3,6 +3,7 @@
 use std::f64::consts::PI;
 pub mod chat;
 pub mod ocr;
+pub mod tools;
 pub const MAX_RECORDING_SECONDS: f64 = 118.0;
 pub const TARGET_RATE: u32 = 16_000;
 pub const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
@@ -132,6 +133,24 @@ pub fn asr_url(url: &str) -> Result<&str, Error> {
     Ok(url)
 }
 impl Error {
+    /// Stable, content-free labels. Error payloads can contain private text.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Audio(_) => "audio",
+            Self::InvalidAudio => "invalid_audio",
+            Self::TooLong => "too_long",
+            Self::Network(_) => "network",
+            Self::Http(..) => "http",
+            Self::Credential => "credential",
+            Self::Unauthorized => "unauthorized",
+            Self::Clipboard(_) => "clipboard",
+            Self::Storage(_) => "storage",
+            Self::Cancelled => "cancelled",
+            Self::InvalidResponse(_) => "invalid_response",
+            Self::Ocr(_) => "ocr",
+        }
+    }
+
     pub fn user_message(&self) -> &str {
         match self {
             Self::Network(s) | Self::Http(_, s) | Self::InvalidResponse(s) => s,
@@ -169,28 +188,52 @@ fn check_status(code: u16) -> Result<(), Error> {
     };
     Err(Error::Http(code, msg))
 }
-async fn request_response(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Error> {
-    request.send().await.map_err(|e| {
+async fn request_response(
+    operation: &'static str,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Error> {
+    let start = std::time::Instant::now();
+    log::info!("deepseek operation={operation} sending");
+    let response = request.send().await.map_err(|e| {
+        log::warn!(
+            "deepseek operation={operation} failed timeout={} connect={} ms={}",
+            e.is_timeout(),
+            e.is_connect(),
+            start.elapsed().as_millis()
+        );
         if e.is_timeout() {
             Error::Network("连接 DeepSeek 超时，请检查网络后重试。".into())
         } else {
             Error::Network("无法连接 DeepSeek，请检查网络后重试。".into())
         }
-    })
+    })?;
+    let code = response.status();
+    let level = if code.is_success() {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    };
+    log::log!(
+        level,
+        "deepseek operation={operation} http={} headers_ms={}",
+        code.as_u16(),
+        start.elapsed().as_millis()
+    );
+    Ok(response)
 }
-async fn send(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Error> {
-    let response = request_response(request).await?;
+async fn send(operation: &'static str, request: reqwest::RequestBuilder) -> Result<Vec<u8>, Error> {
+    let response = request_response(operation, request).await?;
     check_status(response.status().as_u16())?;
     read_body(response, 2 * 1024 * 1024).await
 }
 async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| Error::Network("无法读取 DeepSeek 响应，请检查网络。".into()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        log::warn!("deepseek response_read_failed timeout={}", e.is_timeout());
+        Error::Network("无法读取 DeepSeek 响应，请检查网络。".into())
+    })? {
         if bytes.len() + chunk.len() > limit {
+            log::warn!("deepseek response_too_large limit={limit}");
             return Err(Error::InvalidResponse("DeepSeek 响应超过大小限制。".into()));
         }
         bytes.extend_from_slice(&chunk);
@@ -202,7 +245,7 @@ pub async fn test_connection(key: &str) -> Result<(), Error> {
     let request = client(15)?
         .get("https://api.deepseek.com/models")
         .bearer_auth(key);
-    parse_models(&send(request).await?)
+    parse_models(&send("models", request).await?)
 }
 fn parse_models(bytes: &[u8]) -> Result<(), Error> {
     let valid = serde_json::from_slice::<serde_json::Value>(bytes)
@@ -268,7 +311,7 @@ pub async fn translate(key: &str, source: &str, target: Language) -> Result<Stri
         .bearer_auth(key)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(translation_body(source, target).to_string());
-    parse_translation(&send(request).await?)
+    parse_translation(&send("translate", request).await?)
 }
 
 fn parse_translation(bytes: &[u8]) -> Result<String, Error> {
@@ -298,7 +341,7 @@ pub async fn transcribe(key: &str, wav: Vec<u8>) -> Result<String, Error> {
         .post(ENDPOINT)
         .bearer_auth(key)
         .multipart(reqwest::multipart::Form::new().part("file", part));
-    parse_response(&send(request).await?)
+    parse_response(&send("asr", request).await?)
 }
 fn parse_response(bytes: &[u8]) -> Result<String, Error> {
     let obj: serde_json::Value = serde_json::from_slice(bytes)

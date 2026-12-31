@@ -1,5 +1,5 @@
 //! The audio driver runs in a short-lived process. Only the parent can upload.
-use crate::{playback, store};
+use crate::{diagnostics, lxmusic, playback, store};
 use cpal::{
     SampleFormat as F,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::timeout,
 };
 const DEVICE: &str = "无法使用麦克风。请检查默认输入设备和麦克风权限后重试。";
@@ -80,6 +80,11 @@ fn capture(simulated: bool) -> Result<(), u8> {
         let config = d.default_input_config().map_err(|_| b'E')?;
         let cfg = config.config();
         let rate = cfg.sample_rate.0;
+        log::info!(
+            "capture device rate={rate} channels={} format={:?}",
+            cfg.channels,
+            config.sample_format()
+        );
         if !(8000..=192000).contains(&rate) || !(1..=32).contains(&cfg.channels) {
             return Err(b'E');
         }
@@ -151,14 +156,27 @@ fn signal(b: u8) -> Result<(), u8> {
     o.write_all(&[b]).and_then(|_| o.flush()).map_err(|_| b'E')
 }
 pub fn child(simulated: bool) {
+    log::info!("capture start simulated={simulated}");
     if let Err(e) = capture(simulated) {
+        log::warn!(
+            "capture stopped reason={}",
+            match e {
+                b'T' => "too_short",
+                b'Q' => "silence",
+                b'L' => "time_limit",
+                _ => "device_or_pipe",
+            }
+        );
         let _ = signal(e);
+    } else {
+        log::info!("capture delivered");
     }
 }
 pub enum Event {
     Ready,
     Processing,
     Thinking,
+    Music(usize, usize, &'static str),
     Answer(String),
     Speaking,
     Authenticated(bool),
@@ -167,39 +185,90 @@ pub enum Event {
 pub struct Job {
     pub events: mpsc::Receiver<Event>,
     stop: Option<oneshot::Sender<()>>,
-    cancel: Option<oneshot::Sender<()>>,
+    // Dropping the receiver cancels the job, including pending tool calls.
+    _cancel: watch::Receiver<()>,
 }
-impl Drop for Job {
-    fn drop(&mut self) {
-        if let Some(tx) = self.cancel.take() {
-            let _ = tx.send(());
-        }
-    }
-}
+
+// Each session uses its own runtime. Hand off the player only after cleanup,
+// allowing LX time to publish a restored volume before another session reads it.
+static RECORDING: tokio::sync::Mutex<Option<tokio::time::Instant>> =
+    tokio::sync::Mutex::const_new(None);
+
 impl Job {
+    pub fn wait_for_restore() {
+        drop(RECORDING.blocking_lock());
+    }
     pub fn stop(&mut self) {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
     }
-    pub fn start(demo: bool, chat: Option<store::ChatPrefs>) -> std::io::Result<Self> {
+    pub fn start(
+        demo: bool,
+        chat: bool,
+        prefs: store::ChatPrefs,
+        trace: bool,
+    ) -> std::io::Result<Self> {
         let (tx, events) = mpsc::channel();
         let (stop, rx) = oneshot::channel();
-        let (cancel, abort) = oneshot::channel();
+        let (abort, cancel) = watch::channel(());
         // Every job has a private receiver. Dropping it also prevents late delivery to a new recording.
         std::thread::Builder::new()
             .name("dictapet-session".into())
             .spawn(move || {
+                let id = diagnostics::start_task();
+                let mode = if chat { "chat" } else { "transcription" };
+                let tools = prefs.tools;
+                log::info!("session start mode={mode} demo={demo} tools={} lxmusic={} recording={:?} music_allowed={}",
+                    tools.enabled, tools.lxmusic, tools.recording, chat && !demo && tools.allows_music());
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 else {
+                    log::error!("session runtime_failed");
                     return;
                 };
                 rt.block_on(async {
+                    let mut handoff = tokio::select! {biased;
+                        _ = abort.closed() => {
+                            log::info!("session cancelled stage=waiting");
+                            return;
+                        },
+                        guard = RECORDING.lock() => guard,
+                    };
+                    let adjustment = if demo {
+                        None
+                    } else {
+                        if let Some(ready) = handoff.take() {
+                            tokio::time::sleep_until(ready).await;
+                        }
+                        lxmusic::Adjustment::begin(prefs.tools, &abort).await
+                    };
+                    let captured = tokio::select! {biased;
+                        _ = abort.closed() => None,
+                        wav = record(id, demo, &tx, rx, chat) => Some(wav),
+                    };
+                    // Never cancel this phase. It also runs if the mic failed to open.
+                    if let Some(change) = adjustment {
+                        *handoff = change.restore().await;
+                    }
+                    drop(handoff);
+                    let Some(wav) = captured else {
+                        log::info!("session cancelled stage=capture");
+                        return;
+                    };
+                    match &wav {
+                        Ok(data) => log::info!("recording ready duration_ms={}", (data.len() - 44) / 32),
+                        // Only fixed local recording errors can reach here.
+                        Err(reason) => log::warn!("recording failed reason={reason}"),
+                    }
                     tokio::select! {biased;
-                    _=abort=>{},
-                    result=run(demo,&tx,rx,chat)=>{let _=tx.send(Event::Done(result));}
+                        _ = abort.closed() => log::info!("session cancelled stage=processing"),
+                        result = run(demo, &tx, wav, chat.then_some(prefs), &abort, trace) => {
+                            let ok = result.is_ok();
+                            let delivered = tx.send(Event::Done(result)).is_ok();
+                            log::info!("session finish reply_ok={ok} delivered={delivered}");
+                        }
                     }
                 });
                 rt.shutdown_timeout(Duration::from_secs(1));
@@ -207,22 +276,24 @@ impl Job {
         Ok(Job {
             events,
             stop: Some(stop),
-            cancel: Some(cancel),
+            _cancel: cancel,
         })
     }
 }
-async fn run(
+async fn record(
+    id: u64,
     demo: bool,
     tx: &mpsc::Sender<Event>,
     rx: oneshot::Receiver<()>,
-    prefs: Option<store::ChatPrefs>,
-) -> Result<String, String> {
+    chat: bool,
+) -> Result<Vec<u8>, String> {
     let mut child = tokio::process::Command::new(std::env::current_exe().map_err(|_| STOPPED)?)
         .arg(if demo {
             "--simulate-capture"
         } else {
             "--capture"
         })
+        .arg(id.to_string())
         .env_remove("DEEPSEEK_API_KEY")
         .creation_flags(0x08000000)
         .kill_on_drop(true)
@@ -234,7 +305,7 @@ async fn run(
     let mut input = child.stdin.take().ok_or(STOPPED)?;
     let mut output = child.stdout.take().ok_or(STOPPED)?;
     input
-        .write_u8(if prefs.is_some() { b'J' } else { b'R' })
+        .write_u8(if chat { b'J' } else { b'R' })
         .await
         .map_err(|_| STOPPED)?;
     if !matches!(
@@ -244,8 +315,10 @@ async fn run(
         return Err(DEVICE.into());
     }
     tx.send(Event::Ready).map_err(|_| STOPPED)?;
+    log::info!("recording started");
     let status = tokio::select! {
     _=rx=>{
+    log::info!("recording stop_requested");
     let _=input.write_u8(b'S').await;
     timeout(Duration::from_secs(5),output.read_u8()).await
     },
@@ -270,7 +343,7 @@ async fn run(
     .then_some(())
     .ok_or(STOPPED)?;
     match wav.as_slice() {
-        b"T" if prefs.is_some() => return Err("录音太短，请重新提问。".into()),
+        b"T" if chat => return Err("录音太短，请重新提问。".into()),
         b"T" => return Err(SHORT.into()),
         b"Q" => return Err(QUIET.into()),
         _ => {}
@@ -278,6 +351,18 @@ async fn run(
     if wav.len() > MAX || wav.len() < 8044 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
         return Err(STOPPED.into());
     }
+    Ok(wav)
+}
+
+async fn run(
+    demo: bool,
+    tx: &mpsc::Sender<Event>,
+    wav: Result<Vec<u8>, String>,
+    prefs: Option<store::ChatPrefs>,
+    cancel: &watch::Sender<()>,
+    trace: bool,
+) -> Result<String, String> {
+    let wav = wav?;
     if demo {
         tokio::time::sleep(Duration::from_millis(550)).await;
         if prefs.is_some() {
@@ -291,35 +376,87 @@ async fn run(
         }
         return Ok("这是一条离线演示文本。你可以在这里编辑文字，按 Esc 关闭气泡。".into());
     }
-    let (_, key) = store::resolve().map_err(|_| "无法读取本机凭据，请检查凭据管理器。")?;
+    let (_, key) = store::resolve().map_err(|e| {
+        log::warn!("credential read_failed kind={:?}", e.kind());
+        "无法读取本机凭据，请检查凭据管理器。"
+    })?;
     tokio::task::yield_now().await;
     let response = transcribe(&key, wav).await;
     if response.is_ok() || matches!(response, Err(Error::Unauthorized)) {
         let _ = tx.send(Event::Authenticated(response.is_ok()));
     }
-    let question = response.map_err(|e| e.user_message().to_owned())?;
+    let question = response.map_err(|e| {
+        log::warn!("asr failed reason={}", e.category());
+        e.user_message().to_owned()
+    })?;
+    log::info!("asr recognized chars={}", question.chars().count());
     let Some(prefs) = prefs else {
         return Ok(question);
     };
+    let trace = trace && prefs.tools.allows_music();
+    if trace {
+        diagnostics::detail("asr", &question, &key);
+    }
     tx.send(Event::Thinking).map_err(|_| STOPPED)?;
-    let on_error = |e: Error| {
+    let on_error = |stage: &'static str, e: Error| {
+        log::warn!("{stage} failed reason={}", e.category());
         if e == Error::Unauthorized {
             let _ = tx.send(Event::Authenticated(false));
         }
         e.user_message().to_owned()
     };
     tokio::task::yield_now().await;
-    let reply = chat::answer(&key, &question, &store::chat_prompt(), &prefs.style)
-        .await
-        .map_err(on_error)?;
+    let answer = chat::answer(
+        &key,
+        &question,
+        &store::chat_prompt(),
+        &prefs.style,
+        prefs.tools,
+    )
+    .await
+    .map_err(|e| on_error("chat", e))?;
+    let reply = match answer {
+        chat::Answer::Text(reply) => reply,
+        chat::Answer::Music(steps) => {
+            if trace {
+                diagnostics::detail("model", &steps, &key);
+            }
+            let plan =
+                dictapet_rust::tools::prepare(&question, steps).map_err(|e| on_error("plan", e))?;
+            if trace {
+                diagnostics::detail("plan", &plan, &key);
+            }
+            let result = lxmusic::execute(plan, prefs.tools, cancel, |i, n, label| {
+                let _ = tx.send(Event::Music(i, n, label));
+            })
+            .await
+            .unwrap_or_else(|reason| {
+                log::warn!("music failed reason={reason}");
+                reason.to_owned()
+            });
+            let reply = chat::Reply::feedback(&result);
+            if !prefs.tools.speak {
+                log::info!("tts skipped reason=music_feedback_disabled");
+                return Ok(reply.text().to_owned());
+            }
+            reply
+        }
+    };
     tx.send(Event::Answer(reply.text().to_owned()))
         .map_err(|_| STOPPED)?;
     tokio::task::yield_now().await;
     let pcm = chat::synthesize(&key, &reply, prefs.voice)
         .await
-        .map_err(on_error)?;
+        .map_err(|e| on_error("tts", e))?;
+    log::info!(
+        "tts synthesized duration_ms={}",
+        pcm.len() * 1000 / chat::SAMPLE_RATE as usize
+    );
     tx.send(Event::Speaking).map_err(|_| STOPPED)?;
     tokio::task::yield_now().await;
-    playback::play(pcm).await?;
+    playback::play(pcm)
+        .await
+        .inspect_err(|_| log::warn!("playback failed"))?;
+    log::info!("playback completed");
     Ok(reply.text().to_owned())
 }

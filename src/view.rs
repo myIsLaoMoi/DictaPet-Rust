@@ -2,6 +2,7 @@ use crate::{
     draw::*,
     store::{ChatPrefs, Key, Kind, Prefs, Shortcut},
 };
+use dictapet_rust::tools::Recording;
 use tiny_skia::Pixmap;
 mod floating;
 pub use floating::{Artwork, Bubble, ChatStage, Feedback, Pet, TranslationView};
@@ -41,6 +42,15 @@ pub enum Action {
     Export,
     GeneralTab,
     ChatTab,
+    ToolsTab,
+    EnableTools,
+    EnableMusic,
+    CheckMusic,
+    LaunchMusic,
+    SpeakMusic,
+    RecordIgnore,
+    RecordLower,
+    RecordPause,
     EnableChat,
     Stella,
     Tide,
@@ -56,6 +66,7 @@ pub struct Layout {
 }
 pub const ENTRY_RECT: Box2 = [64, 139, 418, 23];
 pub const STYLE_RECT: Box2 = [167, 308, 401, 23];
+pub const PORT_RECT: Box2 = [168, 174, 75, 23];
 const ACCENT: u32 = 0x465ffa;
 const INK: u32 = 0x152c58;
 const SECONDARY: u32 = 0x506689;
@@ -338,9 +349,9 @@ impl Layout {
         }
         self.draw_switch(x, y, row.value, hot);
     }
-    fn switch(&mut self, id: Action, x: i32, y: i32, value: f32) {
+    fn switch(&mut self, id: Action, title: &str, x: i32, y: i32, value: f32) {
         self.buttons
-            .push(Button(id, [x - 6, y - 15, 56, 30], "启用语音聊天".into()));
+            .push(Button(id, [x - 6, y - 15, 56, 30], title.into()));
         self.draw_switch(x, y, value, self.hover == Some(id));
     }
     fn draw_switch(&mut self, x: i32, y: i32, value: f32, hot: bool) {
@@ -387,14 +398,22 @@ impl Layout {
         c.line(&[(659, 27), (659, 43)], 0xb8c8ea, 1.);
         if v.settings {
             ui.segment(
-                [187, 17, 216, 36],
-                [(GeneralTab, "常规设置"), (ChatTab, "语音聊天")],
-                v.chat_tab,
+                [187, 17, 304, 36],
+                [
+                    (GeneralTab, "常规设置"),
+                    (ChatTab, "语音聊天"),
+                    (ToolsTab, "工具中心"),
+                ],
+                match v.page {
+                    Page::General => GeneralTab,
+                    Page::Chat => ChatTab,
+                    Page::Tools => ToolsTab,
+                },
             );
-            if v.chat_tab {
-                ui.chat_preferences(v)
-            } else {
-                ui.preferences(v, portrait)
+            match v.page {
+                Page::General => ui.preferences(v, portrait),
+                Page::Chat => ui.chat_preferences(v),
+                Page::Tools => ui.tool_preferences(v),
             }
             ui.settings_footer(v);
         } else {
@@ -495,12 +514,17 @@ impl Layout {
         };
         self.button(id, [235, 279, 126, 48], name);
     }
-    fn segment(&mut self, [x, y, w, h]: Box2, options: [(Action, &str); 2], second: bool) {
+    fn segment<const N: usize>(
+        &mut self,
+        [x, y, w, h]: Box2,
+        options: [(Action, &str); N],
+        active: Action,
+    ) {
         self.paint.rect([x, y, w, h], 12, 0xe1e9fd);
-        let width = (w - 8) / 2;
+        let width = (w - 4) / N as i32 - 2;
         for (i, (id, label)) in options.into_iter().enumerate() {
             let rect = [x + 3 + i as i32 * (width + 2), y + 3, width, h - 6];
-            let selected = second == (i == 1);
+            let selected = id == active;
             self.buttons.push(Button(id, rect, label.into()));
             if selected || self.hover == Some(id) {
                 self.paint.rect(rect, 9, WHITE);
@@ -555,7 +579,13 @@ impl Layout {
             false,
             SECONDARY,
         );
-        self.switch(EnableChat, 667, 105, v.level(EnableChat, v.chat.enabled));
+        self.switch(
+            EnableChat,
+            "启用语音聊天",
+            667,
+            105,
+            v.level(EnableChat, v.chat.enabled),
+        );
         self.shortcut_input(v, v.chat.shortcut, 154, 140);
 
         let c = &mut self.paint;
@@ -590,10 +620,115 @@ impl Layout {
         self.segment(
             [154, 248, 264, 38],
             [(Stella, "海星 · 女声"), (Tide, "暗潮 · 男声")],
-            v.chat.voice == dictapet_rust::chat::Voice::Tide,
+            if v.chat.voice == dictapet_rust::chat::Voice::Tide {
+                Tide
+            } else {
+                Stella
+            },
         );
         self.dropdown(StylePreset, [594, 299, 116, 40], "选择预设");
         self.button(EditPrompt, [594, 399, 116, 38], "编辑提示词");
+    }
+    fn tool_preferences(&mut self, v: &View) {
+        let tools = v.chat.tools;
+        let c = &mut self.paint;
+        c.rect([44, 87, 400, 35], 0, WHITE);
+        c.rect([50, 91, 28, 28], 9, 0xeaf0ff);
+        sliders(c, 64, 105, ACCENT);
+        c.left([88, 104, 146], "AI 工具调用", 17, true, INK);
+        c.left(
+            [231, 105, 420],
+            "语音聊天中可说「先调低音量，再点歌」，最多 6 步。",
+            14,
+            false,
+            SECONDARY,
+        );
+        c.line(&[(49, 127), (711, 127)], 0xdde6f7, 1.);
+        c.left([50, 148, 157], "启用洛雪音乐", 15, true, INK);
+        c.left(
+            [231, 148, 420],
+            "请先在洛雪桌面版中开启开放 API 服务。",
+            14,
+            false,
+            SECONDARY,
+        );
+        c.left([50, 185, 100], "本机端口", 14, true, INK);
+        c.rect([154, 167, 102, 36], 10, 0xcfdbf3);
+        c.rect([155, 168, 100, 34], 9, 0xf8faff);
+        c.left(
+            [392, 185, 320],
+            "仅检查播放状态和点歌协议，不控制播放器。",
+            13,
+            false,
+            SECONDARY,
+        );
+        c.rect([45, 242, 670, 207], 12, WHITE);
+        c.left([50, 263, 218], "点歌、搜索时自动唤起洛雪", 14, true, INK);
+        c.left([414, 263, 228], "朗读音乐操作结果", 14, true, INK);
+        c.line(&[(49, 287), (711, 287)], 0xdde6f7, 1.);
+        c.left([50, 315, 100], "录音时", 14, true, INK);
+        c.left([490, 315, 221], "转写与语音聊天共用", 13, false, SECONDARY);
+        c.left(
+            [50, 350, 660],
+            match tools.recording {
+                Recording::Ignore => "录音时保持音乐原样。可单独启用洛雪音乐并选择降低音量或暂停。",
+                Recording::Lower => {
+                    "启用洛雪后，录音时音量最多保留 15%，停录时若未手动调节则恢复。"
+                }
+                Recording::Pause => {
+                    "启用洛雪后，仅暂停正在播放的歌曲，停录时若仍停在原曲则继续播放。"
+                }
+            },
+            13,
+            false,
+            SECONDARY,
+        );
+        c.line(&[(49, 373), (711, 373)], 0xdde6f7, 1.);
+        c.left([50, 398, 100], "可用工具", 14, true, INK);
+        c.left(
+            [154, 398, 556],
+            "点歌、搜索、暂停、继续、下一首、上一首、设置或增减音量",
+            14,
+            false,
+            SECONDARY,
+        );
+        c.left(
+            [154, 427, 556],
+            "静音或取消静音、跳转进度、收藏或取消收藏、查询播放信息",
+            14,
+            false,
+            SECONDARY,
+        );
+        for (id, title, x, y, enabled) in [
+            (EnableTools, "AI 工具调用", 667, 105, tools.enabled),
+            (EnableMusic, "启用洛雪音乐", 667, 148, tools.lxmusic),
+            (LaunchMusic, "自动唤起洛雪", 310, 263, tools.auto_launch),
+            (SpeakMusic, "朗读音乐操作结果", 667, 263, tools.speak),
+        ] {
+            self.switch(id, title, x, y, v.level(id, enabled));
+        }
+        self.button(
+            CheckMusic,
+            [270, 167, 104, 36],
+            if v.testing {
+                "检查中…"
+            } else {
+                "检查连接"
+            },
+        );
+        self.segment(
+            [154, 296, 310, 38],
+            [
+                (RecordIgnore, "不处理"),
+                (RecordLower, "降低音量"),
+                (RecordPause, "暂停"),
+            ],
+            match tools.recording {
+                Recording::Ignore => RecordIgnore,
+                Recording::Lower => RecordLower,
+                Recording::Pause => RecordPause,
+            },
+        );
     }
     fn preferences(&mut self, v: &View, portrait: &Pixmap) {
         {
@@ -759,7 +894,16 @@ impl Layout {
         } else {
             WARN
         };
-        if v.notice.is_empty() && v.chat_tab {
+        if v.notice.is_empty() && v.page == Page::Tools {
+            self.paint.label(
+                [132, 471, 456, 48],
+                "语音控制需同时启用语音聊天、AI 工具调用和洛雪音乐",
+                13,
+                false,
+                SECONDARY,
+                true,
+            );
+        } else if v.notice.is_empty() && v.page == Page::Chat {
             self.paint.label(
                 [132, 471, 456, 48],
                 "与常规设置共用 API Key，保存后唤醒桌宠即可使用",
@@ -802,9 +946,16 @@ pub enum Auth {
     Verified,
     Rejected,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    General,
+    Chat,
+    Tools,
+}
 #[derive(Default)]
 pub struct View {
-    pub chat_tab: bool,
+    pub page: Page,
     pub chat: ChatPrefs,
     pub focused: bool,
     pub slide: Option<(Action, std::time::Instant)>,
