@@ -4,7 +4,7 @@
 
 从 [GitHub Releases](https://github.com/myIsLaoMoi/DictaPet-Rust/releases/latest) 下载 `DictaPet.exe`，双击打开启动台。Windows x64 单文件程序，图片和图标已嵌入。日常使用无需 Python、Qt 或 Rust 开发环境。
 
-当前源码为第十四版 `v14`（程序版本 `0.15.2`）。各版截图、已完成的功能和未验证的部分见[版本记录](CHANGELOG.md)。仓库不包含 `dist/`，从源码获取项目后可按下方的[重建步骤](#实现与重建)生成程序。
+当前源码基于第十四版 `v14`（程序版本 `0.15.2`），包含尚未发布的语音点歌修复。各版截图、已完成的功能和未验证的部分见[版本记录](CHANGELOG.md)。仓库不包含 `dist/`，从源码获取项目后可按下方的[重建步骤](#实现与重建)生成程序。
 
 ![启动台](docs/launcher-v11.png)
 
@@ -191,5 +191,7 @@ cargo build --locked --release
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item -LiteralPath target\release\DictaPet.exe -Destination dist\DictaPet.exe
 ```
+
+常规测试会检查界面绘制，默认不保存截图。如需导出预览图，在 PowerShell 中先设置 `$env:DICTAPET_PREVIEW_DIR = 'target\previews'`，再运行 `cargo test --locked --release --bin DictaPet`。用 `Remove-Item Env:DICTAPET_PREVIEW_DIR` 关闭导出。
 
 已有测试覆盖 118 秒模拟音频、重采样通带和阻带、WAV、识别响应校验、偏好、页面绘制和录音子进程通信。各版实际验证范围见[版本记录](CHANGELOG.md)。

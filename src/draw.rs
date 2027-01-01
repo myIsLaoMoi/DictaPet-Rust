@@ -219,7 +219,13 @@ impl Surface {
         }
     }
     #[cfg(test)]
-    pub fn export(&self, path: &str) {
+    pub fn export(&self, file: &str) {
+        let Some(dir) = std::env::var_os("DICTAPET_PREVIEW_DIR").filter(|dir| !dir.is_empty())
+        else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
         let mut pix = Pixmap::new(self.w as _, self.h as _).unwrap();
         unsafe {
             GdiFlush();
@@ -231,7 +237,7 @@ impl Surface {
         for p in pix.data_mut().as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
-        pix.save_png(path).unwrap()
+        pix.save_png(dir.join(file)).unwrap()
     }
 }
 struct Label {

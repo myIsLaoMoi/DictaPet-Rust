@@ -1,5 +1,11 @@
 # DictaPet-Rust 版本记录
 
+## 未发布
+
+- “搜索明天你好然后播放”会合并成一次点歌。增加歌名、歌手、否定语句和动作顺序的校验，降低换曲后误收藏的风险。
+- 音乐操作未完成时，气泡显示失败原因、转写和对应步骤。详见[点歌排查](docs/voice-music-review.md)。
+- 界面测试默认不写出预览图，需要时可[指定导出目录](README.md#实现与重建)。
+
 ## v14 · 洛雪指令传递与播放确认 · 2026-12-31
 
 程序版本 `0.15.2`。[查看语音指令示例](README.md#洛雪音乐与录音)
@@ -74,7 +80,7 @@
 
 ## v11 · 截图与文件识别 · 2026-12-30
 
-程序版本 `0.12.0`。[查看偏好设置](docs/settings-v11.png)
+程序版本 `0.12.0`。[查看偏好设置](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v0.12.0/docs/settings-v11.png)
 
 - 唤醒桌宠后按 Ctrl+T 框选截图，或右键选择“截图识别”“文件识别…”。截图自动隐藏桌宠和结果窗口，Esc 或右键取消。
 - 设置里可更改或清空快捷键，选择截图或文件作为快捷键功能。语音、截图、文件分别保存自动复制和翻译按钮状态。
@@ -86,7 +92,7 @@
 
 ## v10 · 右键文字翻译 · 2026-12-29
 
-程序版本 `0.11.0`。[查看文字翻译气泡](docs/translation-v10.png) · [查看偏好设置](docs/settings-v10.png)
+程序版本 `0.11.0`。[查看文字翻译气泡](docs/translation-v10.png) · [查看偏好设置](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v0.11.0/docs/settings-v10.png)
 
 - 右键点击桌宠，选择第一项“文字翻译”即可输入或粘贴文字，无需录音。再次打开会保留当前翻译内容，录音或识别时暂时禁用此入口。
 - 在有翻译按钮的气泡中，输入框支持 `Ctrl+Enter` 翻译、`Enter` 换行和 `Esc` 关闭。
@@ -98,7 +104,7 @@
 
 ## v9 · 校对后手动翻译 · 2026-12-29
 
-程序版本 `0.10.0`。[查看翻译设置](docs/settings-v9.png)。
+程序版本 `0.10.0`。[查看翻译设置](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v0.10.0/docs/settings-v9.png)。
 
 - 翻译默认关闭。在偏好设置中启用后，可从九种目标语言中选择默认语言，也可在气泡里临时切换。
 - 校对识别文字后点击“翻译”，使用现有 DeepSeek API Key 调用 Flash 模型。翻译可能产生额外费用。
@@ -110,7 +116,7 @@
 
 ## v8 · 开机自启动与设置页自适应布局 · 2026-12-29
 
-程序版本 `0.9.0`。[查看偏好设置](docs/settings.png)。
+程序版本 `0.9.0`。[查看偏好设置](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v0.9.0/docs/settings.png)。
 
 - 新增默认关闭的“开机自启动”。开启并保存后，当前用户登录 Windows 时会直接唤醒桌宠，未配置 API Key 时打开设置页。手动启动仍显示启动台。
 - 再次收到自启动请求时，已有实例继续运行。保存其他偏好时不会改写启动项。离线演示不会读写启动项。
@@ -122,7 +128,7 @@
 
 ## v7 · 项目更名为 DictaPet-Rust · 2026-12-27
 
-程序版本 `0.8.1`。项目名为「DictaPet-Rust」，软件名为「DictaPet」。[启动台](docs/launcher.png)和[偏好设置](docs/settings.png)已更新。
+程序版本 `0.8.1`。项目名为「DictaPet-Rust」，软件名为「DictaPet」。[启动台](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v0.8.1/docs/launcher.png)和[偏好设置](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v0.8.1/docs/settings.png)已更新。
 
 ### 已完成
 
@@ -225,8 +231,8 @@
 
 ### 已完成
 
-- [启动台](docs/launcher.png)采用蓝紫渐变标题、星光和云朵背景，修整了角色右下方的裁切边缘。底部通过箭头串联录音、转写、编辑与复制三个步骤。
-- [偏好设置](docs/settings.png)为密钥输入框添加聚焦高亮，把显示和隐藏操作放入输入框右侧。测试连接、清除和撤销仍保留文字按钮。
+- [启动台](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v2/docs/launcher.png)采用蓝紫渐变标题、星光和云朵背景，修整了角色右下方的裁切边缘。底部通过箭头串联录音、转写、编辑与复制三个步骤。
+- [偏好设置](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v2/docs/settings.png)为密钥输入框添加聚焦高亮，把显示和隐藏操作放入输入框右侧。测试连接、清除和撤销仍保留文字按钮。
 - 三档桌宠大小增加角色缩略图。偏好开关增加滑动过渡，保存或连接成功时显示带对勾的反馈。真实密钥、录音、转写和剪贴板的处理流程沿用第一版。
 
 ### 已验证
@@ -245,7 +251,7 @@
 
 ### 已实现
 
-- [第一版启动台](docs/v1/launcher.png)和[第一版设置页](docs/v1/settings.png)支持配置 API Key、测试连接、选择桌宠大小、置顶及设置自动复制和清理选项。
+- [第一版启动台](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v1/docs/launcher.png)和[第一版设置页](https://github.com/myIsLaoMoi/DictaPet-Rust/blob/v1/docs/settings.png)支持配置 API Key、测试连接、选择桌宠大小、置顶及设置自动复制和清理选项。
 - 桌宠支持拖动、记住位置和右键菜单。待机和录音使用两张角色图，录音时显示计时，转写时显示识别状态。
 - 已有录音、停止、取消、请求 DeepSeek 转写、在气泡内编辑和复制结果的代码。支持离线演示与程序自检。
 

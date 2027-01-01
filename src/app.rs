@@ -3339,7 +3339,7 @@ mod tests {
                         ui.paint
                             .finish()
                             .unwrap()
-                            .export(&format!("target/{mode}-{width}-{has_output}.png"));
+                            .export(&format!("{mode}-{width}-{has_output}.png"));
                     }
                 }
             }
@@ -3554,7 +3554,7 @@ mod tests {
                     frame
                         .finish()
                         .unwrap()
-                        .export(&format!("target/motion-{name}.png"));
+                        .export(&format!("motion-{name}.png"));
                 }
             }
         }
@@ -3654,7 +3654,7 @@ mod tests {
                         Pet::Music(..) => "Music".to_owned(),
                         _ => format!("{state:?}"),
                     };
-                    frame.export(&format!("target/pet-{name}-{k}.png"));
+                    frame.export(&format!("pet-{name}-{k}.png"));
                 }
             }
         }
@@ -3669,17 +3669,16 @@ mod tests {
     }
     #[test]
     fn preview() {
-        std::fs::create_dir_all("target").unwrap();
         for (settings, bytes, file) in [
             (
                 false,
                 include_bytes!("../assets/home.png").as_slice(),
-                "target/launcher.png",
+                "launcher.png",
             ),
             (
                 true,
                 include_bytes!("../assets/settings.png").as_slice(),
-                "target/settings.png",
+                "settings.png",
             ),
         ] {
             let v = View {
@@ -3787,24 +3786,24 @@ mod tests {
                 let frame = layout.paint.finish().unwrap();
                 if page == Page::Tools {
                     if k == 1. {
-                        frame.export("target/tools-settings.png")
+                        frame.export("tools-settings.png")
                     }
                     continue;
                 }
                 if page == Page::Chat {
                     if k == 1. {
-                        frame.export("target/chat-settings.png")
+                        frame.export("chat-settings.png")
                     }
                     continue;
                 }
                 if translation && k == 1. {
-                    frame.export("target/translation-settings.png")
+                    frame.export("translation-settings.png")
                 }
                 if settings && !translation && k == 1.25 {
-                    frame.export("target/settings-125.png")
+                    frame.export("settings-125.png")
                 }
                 if settings && !translation && k == 1. {
-                    frame.export("target/settings-saved.png")
+                    frame.export("settings-saved.png")
                 }
             }
         }
