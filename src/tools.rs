@@ -8,6 +8,20 @@ pub const MAX_STEPS: usize = 6;
 mod intent;
 pub use intent::prepare;
 
+// LX ignores commas when matching a song. ASR can also insert a pause in
+// the middle of a title. Only normalize for comparison, never for dispatch.
+fn title_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '《' | '》' | ',' | '，'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn same_title(a: &str, b: &str) -> bool {
+    let a = title_key(a);
+    !a.is_empty() && a == title_key(b)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Recording {
@@ -231,8 +245,11 @@ fn invalid(reason: &'static str) -> Error {
             "无法确认搜索结果或排队状态，未执行。请把搜索或排队放在最后。".into()
         }
         "search_only" => "无法确认你是否想播放，未执行。可以说“只搜索”加歌名。".into(),
-        "negated" => "没听清要立即执行哪些操作，请直接说要做的步骤。暂不支持定时。".into(),
-        "unclear_play_target" => "没听清要播放哪首歌，请再说一下歌名和歌手。".into(),
+        "history_unavailable" => "只能查询当前歌曲，无法查看刚才播放过的歌曲。".into(),
+        "negated" => "无法确认是否要立即操作，本次未执行。暂不支持定时。".into(),
+        "unclear_play_target" => "本机没能核对要播放的歌名，本次未执行。".into(),
+        "artist_conflict" => "没能核对指定的歌手，本次未播放。请再说一下歌手和歌名。".into(),
+        "unclear_search_target" => "搜索词与识别内容不符，请再说一次要查的歌名。".into(),
         _ => format!("音乐指令不完整或超出范围，未执行。一次最多 {MAX_STEPS} 步，请按顺序重说。"),
     })
 }
@@ -325,6 +342,7 @@ fn validate(action: &MusicAction) -> Result<(), Error> {
             singer,
             album,
         } if !valid(name)
+            || title_key(name).is_empty()
             || (!singer.is_empty() && !valid(singer))
             || (!album.is_empty() && !valid(album)) =>
         {
@@ -709,5 +727,149 @@ mod tests {
             .len(),
             MAX_STEPS
         );
+    }
+
+    fn title(name: &str) -> MusicAction {
+        Play {
+            name: name.into(),
+            singer: String::new(),
+            album: String::new(),
+        }
+    }
+
+    #[test]
+    fn search_then_listen_accepts_natural_wording_and_asr_punctuation() {
+        for question in [
+            "帮我搜索明天你好然后播放",
+            "帮我搜索《明天，你好》，然后把它播放出来。",
+            "帮我在洛雪音乐里搜索明天你好然后播放",
+            "你能帮我搜一下明天你好然后播放吗？",
+            "搜索明天你好，搜到后播放",
+            "搜索明天你好然后把它放给我听",
+            "找一下明天你好，找到以后再播放这首歌。",
+            "查找明天你好，接着放给我听。",
+            "先搜明天你好，再播放《明天，你好》。",
+        ] {
+            let search = || Search {
+                keywords: "明天你好".into(),
+            };
+            for steps in [
+                vec![title("明天你好")],
+                vec![title("明天，你好")],
+                vec![search()],
+                vec![search(), Resume {}],
+                vec![search(), title("明天你好")],
+            ] {
+                let plan = prepare(question, steps).unwrap_or_else(|e| panic!("{question} {e:?}"));
+                assert!(
+                    matches!(plan.as_slice(), [Play { name, singer, album }]
+                    if matches!(name.as_str(), "明天你好" | "明天，你好")
+                        && singer.is_empty() && album.is_empty()),
+                    "{question} {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn model_plan_keeps_actions_around_a_single_song_request() {
+        let question = "帮我搜一下明天你好，搜到之后放给我听，然后收藏这首歌。";
+        let steps =
+            sequence(json!([{"play":{"name":"明天你好"}},{"collect":{"enabled":true}}])).unwrap();
+        let plan = prepare(question, steps).unwrap();
+        assert!(
+            matches!(plan.as_slice(), [Play { name, .. }, Collect {enabled:true}] if name=="明天你好")
+        );
+        assert!(prepare(question, vec![title("明天你好")]).is_err());
+        assert!(prepare("播放《不想听》", vec![title("不想听")]).is_ok());
+        assert!(prepare("播放然后呢再暂停", vec![title("然后呢"), Pause {}]).is_ok());
+        assert!(prepare("帮我搜索如果爱然后播放", vec![title("如果爱")]).is_ok());
+        assert!(prepare("播放音乐", vec![Resume {}]).is_ok());
+        assert!(
+            prepare(
+                "播放牛奶咖啡的《明天你好》",
+                vec![Play {
+                    name: "明天，你好".into(),
+                    singer: "牛奶咖啡".into(),
+                    album: String::new()
+                }]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_unrequested_playback_is_never_dispatched() {
+        for question in [
+            "只找一下明天你好",
+            "查找明天你好",
+            "在洛雪音乐里只搜索明天你好，不要播放",
+            "我没让你播放明天你好",
+            "我想知道怎么播放明天你好",
+            "给我解释一下播放明天你好这句话",
+            "等我回家就播放明天你好",
+            "帮我搜明天你好然后播放第二首",
+            "搜索明天你好，接着播放别的歌",
+            "播放明天你好，三分钟后暂停",
+        ] {
+            assert!(
+                prepare(question, vec![title("明天你好")]).is_err(),
+                "{question}"
+            );
+        }
+        let request = "帮我搜索明天你好然后播放";
+        assert!(prepare(request, vec![title("明天")]).is_err());
+        assert!(prepare(request, vec![Resume {}]).is_err());
+        assert!(prepare("明天天气怎么样", vec![Pause {}]).is_err());
+        assert!(
+            prepare(
+                "只搜索明天你好，别放",
+                vec![Search {
+                    keywords: "晴天".into()
+                }]
+            )
+            .is_err()
+        );
+        let only = prepare(
+            "只搜索明天你好，别放",
+            vec![Search {
+                keywords: "明天，你好".into(),
+            }],
+        )
+        .unwrap();
+        assert!(matches!(only.as_slice(), [Search { .. }]));
+    }
+
+    #[test]
+    fn values_and_order_must_agree_even_without_commas() {
+        let louder = || Volume {
+            mode: VolumeMode::Increase,
+            percent: 80,
+        };
+        let softer = || Volume {
+            mode: VolumeMode::Decrease,
+            percent: 10,
+        };
+        assert!(prepare("帮我把声音调低10%", vec![louder()]).is_err());
+        assert!(prepare("帮我跳到30秒", vec![Seek { seconds: 150 }]).is_err());
+        assert!(prepare("帮我跳到一分半", vec![Seek { seconds: 90 }]).is_ok());
+        for question in ["跳到一分三十秒", "快进到1分30秒", "跳转到1:30"] {
+            assert!(prepare(question, vec![Seek { seconds: 90 }]).is_ok());
+            assert!(prepare(question, vec![Seek { seconds: 30 }]).is_err());
+        }
+        assert!(prepare("快进30秒", vec![Seek { seconds: 30 }]).is_err());
+        for question in ["把音量调到三成", "声音调到百分之三十", "音量设为30%"]
+        {
+            let set = |percent| Volume {
+                mode: VolumeMode::Set,
+                percent,
+            };
+            assert!(prepare(question, vec![set(30)]).is_ok());
+            assert!(prepare(question, vec![set(80)]).is_err());
+        }
+        let request = "先把音量调小10%播放明天你好";
+        assert!(prepare(request, vec![title("明天你好"), louder()]).is_err());
+        assert!(prepare(request, vec![louder(), title("明天你好")]).is_err());
+        assert!(prepare(request, vec![softer(), title("明天你好")]).is_ok());
     }
 }

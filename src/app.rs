@@ -1608,6 +1608,7 @@ impl App {
         )
     }
     fn finish(&mut self, result: std::result::Result<String, String>) -> Result<()> {
+        let music = matches!(self.chat, Some(ChatStage::Music(..)));
         self.job = None;
         self.begin = None;
         self.processing = false;
@@ -1615,6 +1616,7 @@ impl App {
         if let Some(stage) = self.chat {
             if matches!(stage, ChatStage::Speaking | ChatStage::Synthesizing) {
                 self.chat = Some(match result {
+                    _ if self.feedback == Feedback::MusicError => ChatStage::Failed,
                     Ok(_) => ChatStage::Answered,
                     Err(_) if self.v.auth == Auth::Rejected => {
                         ChatStage::NoAudio("合成失败，请检查 API Key")
@@ -1635,6 +1637,7 @@ impl App {
             });
         }
         self.feedback = match &result {
+            Err(_) if music => Feedback::MusicError,
             Err(_) if self.v.auth == Auth::Rejected => Feedback::Rejected,
             Err(_) if self.kind != Kind::Speech => Feedback::OcrError,
             Err(_) => Feedback::Error,
@@ -1924,8 +1927,12 @@ impl App {
                 Ok(Event::Music(i, n, label)) => self.chat = Some(ChatStage::Music(i, n, label)),
                 Ok(Event::Answer(reply)) => {
                     self.chat = Some(ChatStage::Synthesizing);
-                    self.feedback = Feedback::Ready;
-                    self.open_bubble(Some(reply))?;
+                    self.feedback = if reply.is_err() {
+                        Feedback::MusicError
+                    } else {
+                        Feedback::Ready
+                    };
+                    self.open_bubble(Some(reply.unwrap_or_else(|reason| reason)))?;
                 }
                 Ok(Event::Speaking) => {
                     self.chat = Some(ChatStage::Speaking);
@@ -3417,6 +3424,7 @@ mod tests {
             Feedback::Demo,
             Feedback::Empty,
             Feedback::Error,
+            Feedback::MusicError,
             Feedback::Rejected,
         ] {
             for below in [false, true] {
@@ -3429,7 +3437,8 @@ mod tests {
                         truncated: false,
                     };
                     let [_, top, _, h] = b.editor();
-                    let ui = Layout::bubble(1., None, b, feedback, None, None).unwrap();
+                    let chat = (feedback == Feedback::MusicError).then_some(ChatStage::Failed);
+                    let ui = Layout::bubble(1., None, b, feedback, None, chat).unwrap();
                     let copy = ui.buttons.iter().find(|btn| btn.0 == Copy);
                     assert_eq!(copy.is_none(), feedback.error());
                     if let Some(Button(_, [_, y, _, _], name)) = copy {
@@ -3450,6 +3459,7 @@ mod tests {
         }
         assert_eq!(Feedback::Rejected.pet(), Pet::CheckKey);
         assert_eq!(Feedback::Error.pet(), Pet::Retry);
+        assert_eq!(Feedback::MusicError.pet(), Pet::Retry);
         assert_eq!(Feedback::Failed.pet(), Pet::Complete);
     }
     #[test]

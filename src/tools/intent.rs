@@ -1,29 +1,58 @@
 //! DeepSeek plans the actions. Explicit spoken cues can flag conflicts, but
 //! punctuation and the number of natural-language phrases are not a plan.
 //! Never generate actions from a text answer or from ordinary transcription.
-use super::{Error, MAX_STEPS, MusicAction, VolumeMode, invalid, validate};
+use super::{Error, MAX_STEPS, MusicAction, VolumeMode, invalid, same_title, title_key, validate};
 use MusicAction::*;
+
+mod song;
+use song::{direct_title, fold_search_play, refers_to_search, search_term};
 
 fn clean(mut s: &str) -> &str {
     let trim = |c: char| c.is_whitespace() || "，,。！!；;、".contains(c);
     s = s.trim_matches(trim);
-    while let Some(rest) = [
-        "麻烦你",
-        "麻烦",
-        "请你",
-        "请",
-        "帮我",
-        "给我",
-        "首先",
-        "先",
-        "再",
-    ]
-    .iter()
-    .find_map(|prefix| s.strip_prefix(prefix))
-    {
+    loop {
+        // The app name and politeness markers can come in either order.
+        let polite = strip(
+            s,
+            &[
+                "麻烦你",
+                "麻烦",
+                "请你",
+                "请",
+                "帮我",
+                "帮忙",
+                "给我",
+                "首先",
+                "现在就",
+                "现在",
+                "直接",
+                "立刻",
+                "先",
+                "再",
+                "你能不能",
+                "能不能",
+                "你能",
+                "你可以",
+                "可不可以",
+                "可以帮我",
+                "能帮我",
+                "能否",
+                "我想让你",
+            ],
+        );
+        let player = || {
+            let rest = strip(s, &["打开", "在", "去", "用"])?;
+            let rest = rest
+                .strip_prefix("洛雪")
+                .and_then(|name| strip(name, &["音乐播放器", "音乐软件", "音乐", "播放器"]))
+                .or_else(|| strip(rest, &["洛雪", "音乐播放器", "音乐软件"]))?;
+            Some(strip(rest, &["里面", "里", "中"]).unwrap_or(rest))
+        };
+        let Some(rest) = polite.or_else(player) else {
+            return s;
+        };
         s = rest.trim_start_matches(trim);
     }
-    s
 }
 
 fn has(s: &str, words: &[&str]) -> bool {
@@ -37,191 +66,8 @@ fn strip<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
         .map(str::trim)
 }
 
-// More weight is given to a title explicitly marked with 《》 or 叫.
-// Keep descriptive words and a possible artist separate from the song title.
-fn direct_title(s: &str) -> Option<(&str, bool)> {
-    let target = strip(
-        s,
-        &[
-            "播放",
-            "放一首",
-            "放首",
-            "我想听",
-            "想听",
-            "我要听",
-            "来一首",
-            "点一首",
-            "放",
-        ],
-    )?;
-    if let Some((_, rest)) = target.split_once('《')
-        && let Some((title, _)) = rest.split_once('》')
-    {
-        return Some((title.trim(), true));
-    }
-    if let Some((prefix, rest)) = target.split_once('叫')
-        && (prefix.is_empty() || has(prefix, &["那个", "那首", "一首", "名字", "歌名", "，", ","]))
-    {
-        let rest = rest.strip_prefix("做").unwrap_or(rest).trim();
-        let rest = rest.strip_suffix('吧').unwrap_or(rest);
-        let title = [
-            "的那首歌",
-            "的日本音乐",
-            "的日语歌",
-            "的音乐",
-            "的歌曲",
-            "这首歌",
-            "的歌",
-        ]
-        .iter()
-        .find_map(|suffix| rest.strip_suffix(suffix))
-        .unwrap_or(rest);
-        return Some((title.trim(), true));
-    }
-    let target = strip(target, &["一首", "一下"]).unwrap_or(target);
-    if target.contains(['，', ','])
-        || matches!(
-            target,
-            "" | "音乐" | "歌曲" | "歌" | "它" | "这首歌" | "下一首" | "上一首"
-        )
-    {
-        return None;
-    }
-    Some((target, false))
-}
-
-fn region(s: &str) -> bool {
-    matches!(
-        s,
-        "日本" | "日文" | "日语" | "英文" | "英语" | "韩国" | "韩语" | "中文" | "粤语" | "国语"
-    )
-}
-
-fn search_artist<'a>(clause: &str, name: &str, keywords: &'a str) -> &'a str {
-    // Preserve an artist from the search terms if spoken explicitly or a
-    // separate Latin artist alongside a non-Latin title (e.g. YOASOBI 群青).
-    if let Some(extra) = keywords
-        .strip_prefix(name)
-        .or_else(|| keywords.strip_suffix(name))
-    {
-        let extra =
-            extra.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '《' | '》'));
-        if !extra.is_empty()
-            && !region(extra)
-            && (clause.contains(&format!("{extra}的"))
-                || (!name.is_ascii()
-                    && extra.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
-                    && extra.chars().any(char::is_uppercase)))
-        {
-            return extra;
-        }
-    }
-    ""
-}
-
-fn repair_search(
-    clause: &str,
-    title: &str,
-    explicit: bool,
-    keywords: &str,
-) -> Result<MusicAction, Error> {
-    let keywords = keywords.trim();
-    let mut name = title;
-    let mut singer = "";
-    if !explicit
-        && let Some((prefix, rest)) = title.split_once('的')
-        && !prefix.is_empty()
-        && !rest.is_empty()
-        && !keywords.contains(title)
-        && keywords.contains(rest)
-        && (region(prefix) || keywords.contains(prefix))
-    {
-        name = rest.trim();
-        if !region(prefix) {
-            singer = prefix.trim();
-        }
-    }
-    if singer.is_empty() {
-        singer = search_artist(clause, name, keywords);
-    }
-    if name.is_empty() || (!explicit && !keywords.to_lowercase().contains(&name.to_lowercase())) {
-        return Err(invalid("unclear_play_target"));
-    }
-    log::info!(
-        "chat corrected=search_to_play singer_provided={}",
-        !singer.is_empty()
-    );
-    Ok(Play {
-        name: name.into(),
-        singer: singer.into(),
-        album: String::new(),
-    })
-}
-
-fn align(clause: &str, step: &mut MusicAction) -> Result<(), Error> {
-    let only_search = strip(clause, &["只搜", "仅搜", "只查", "光搜"]).is_some()
-        || (clause.starts_with('搜')
-            && !has(clause, &["并播放", "放出来", "播放它", "来听", "想听"]));
-    if only_search && !matches!(step, Search { .. }) {
-        return Err(invalid("search_only"));
-    }
-    if matches!(step, Play { .. } | Resume {} | Search { .. })
-        && !only_search
-        && has(
-            clause,
-            &[
-                "别放",
-                "别播",
-                "不播",
-                "不要放",
-                "不要播",
-                "不用播",
-                "不想听",
-                "别继续",
-            ],
-        )
-    {
-        return Err(invalid("negated"));
-    }
-    if let Some((title, explicit)) = direct_title(clause) {
-        match step {
-            Search { keywords } if !has(clause, &["只搜", "只查", "怎么", "为什么", "“", "”"]) =>
-            {
-                *step = repair_search(clause, title, explicit, keywords)?;
-            }
-            Play { name, singer, .. } => {
-                let clean_name = name.trim().trim_matches(['《', '》']);
-                if explicit
-                    && !title.is_empty()
-                    && clean_name != title
-                    && clean_name.contains(title)
-                {
-                    // A provider can put the whole query into the title field.
-                    if singer.is_empty() {
-                        *singer = search_artist(clause, title, clean_name).into();
-                    }
-                    *name = title.to_owned();
-                    log::info!("chat corrected=play_title");
-                    return Ok(());
-                }
-                let lower = clean_name.to_lowercase();
-                let title = title.to_lowercase();
-                if lower.is_empty()
-                    || (explicit
-                        && title != lower
-                        && title.trim_end_matches(['吧', '啊', '呀', '呢', '？', '?']) != lower)
-                    || (!explicit
-                        && !title.contains(&lower)
-                        && !has(&title, &["那首", "那个", "那支"]))
-                {
-                    return Err(invalid("unclear_play_target"));
-                }
-                *name = clean_name.to_owned();
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+fn without_tone(s: &str) -> &str {
+    s.trim_end_matches(['吧', '啊', '呀', '呢', '吗', '？', '?'])
 }
 
 // These fragments supply hints, not a second copy of the model's plan.
@@ -231,8 +77,8 @@ fn clauses(question: &str) -> Vec<String> {
     let mut in_title = false;
     for (i, ch) in question.char_indices() {
         match ch {
-            '《' => in_title = true,
-            '》' => in_title = false,
+            '《' | '“' => in_title = true,
+            '》' | '”' => in_title = false,
             _ => {}
         }
         if in_title || i < start {
@@ -240,10 +86,24 @@ fn clauses(question: &str) -> Vec<String> {
         }
         let rest = &question[i..];
         let Some(sep) = [
+            "搜索完了",
+            "搜索完",
+            "搜到之后",
+            "搜到以后",
+            "搜到后",
+            "搜出来以后",
+            "搜到了就",
+            "找到了就",
+            "找到之后",
+            "找到以后",
+            "找到后",
+            "搜到就",
+            "找到就",
             "然后",
             "接着",
             "最后",
             "之后",
+            "后",
             "并且",
             "并",
             "再",
@@ -259,28 +119,51 @@ fn clauses(question: &str) -> Vec<String> {
             "；",
             ";",
             "、",
+            "成",
+            "%",
+            "％",
         ]
         .iter()
         .find(|s| rest.starts_with(**s)) else {
             continue;
         };
+        if *sep == "后" {
+            // Bare 后 only links a search to a following playback request.
+            // It can also end a title (下一站天后) or a time qualifier.
+            let lead = clean(&question[start..i]);
+            if strip(
+                rest[sep.len()..].trim_start(),
+                &["播放", "放", "播", "再播", "再放"],
+            )
+            .is_none()
+                || search_term(lead).is_none()
+                || lead.ends_with(['秒', '分', '钟', '时'])
+                || lead.strip_suffix('天').and_then(trailing_number).is_some()
+            {
+                continue;
+            }
+        }
         let tail = clean(&rest[sep.len()..]);
-        if !matches!(
-            *sep,
-            "然后" | "接着" | "并且" | "顺便" | "同时" | "还要" | "接下来"
-        ) && strip(
+        // "然后" can be part of a title too. A connector on its own is
+        // insufficient evidence for another command.
+        if strip(
             tail,
             &[
                 "把",
                 "将",
                 "播放",
                 "放",
+                "播",
+                "开始播放",
+                "进行播放",
+                "点",
                 "我想听",
                 "想听",
                 "点一首",
                 "来一首",
                 "调",
                 "音量",
+                "声音",
                 "切",
                 "下一首",
                 "上一首",
@@ -295,8 +178,11 @@ fn clauses(question: &str) -> Vec<String> {
                 "找",
                 "只搜",
                 "仅搜",
+                "只找",
+                "仅找",
                 "告诉我",
                 "快进",
+                "快退",
                 "降低",
                 "提高",
                 "大声",
@@ -309,7 +195,14 @@ fn clauses(question: &str) -> Vec<String> {
         {
             continue;
         }
-        let part = clean(&question[start..i]);
+        // A percentage can run directly into the next command. Keep the
+        // unit in the preceding fragment for numeric validation.
+        let end = if matches!(*sep, "成" | "%" | "％") {
+            i + sep.len()
+        } else {
+            i
+        };
+        let part = clean(&question[start..end]);
         if !part.is_empty() {
             parts.push(part.to_owned());
         }
@@ -322,119 +215,123 @@ fn clauses(question: &str) -> Vec<String> {
     parts
 }
 
-// Treat references back to the search as one request. A different title,
-// a negation or a result number must never be swallowed as a pronoun.
-fn refers_to_search(rest: &str, target: &str) -> bool {
-    let rest = rest.trim_end_matches(['吧', '啊', '呀', '呢', '？', '?']);
-    if direct_title(rest).is_some_and(|(name, _)| name.trim_matches(['《', '》']) == target) {
-        return true;
+// Only compare unambiguous spoken amounts. Leave "a bit louder" to the model.
+fn trailing_number(text: &str) -> Option<u32> {
+    let text = text.trim_end();
+    let number = text
+        .rsplit(|c: char| !c.is_ascii_digit() && !"零一二两三四五六七八九十百".contains(c))
+        .next()?;
+    if let Ok(value) = number.parse() {
+        return Some(value);
     }
-    let object = [
-        "这首音乐",
-        "这首歌曲",
-        "这首歌",
-        "这首",
-        "这支歌",
-        "这首曲子",
-        "这首曲",
-        "它",
-    ];
-    let mut rest = rest;
-    if let Some(s) = strip(rest, &["把", "将"]) {
-        let Some(s) = strip(s, &object) else {
-            return false;
-        };
-        rest = clean(s);
-    }
-    let Some(s) = strip(rest, &["进行播放", "播放", "放"]) else {
-        return false;
+    let digit = |s: &str| match s {
+        "两" => Some(2),
+        _ if s.chars().count() == 1 => "零一二三四五六七八九"
+            .chars()
+            .position(|c| s.starts_with(c))
+            .map(|i| i as u32),
+        _ => None,
     };
-    let s = strip(s, &["一下"]).unwrap_or(s);
-    let s = strip(s, &object).unwrap_or(s);
-    matches!(s, "" | "出来" | "一下" | "给我听" | "来听" | "一下给我听")
-}
-
-// “先搜 X 再播放它” is one searchPlay, even in a longer sequence.
-// Resume would start the previous song, so never send it for this pair.
-fn fold_search_play(parts: &mut Vec<String>, steps: &mut Vec<MusicAction>) -> Result<(), Error> {
-    for i in (1..parts.len()).rev() {
-        let Some(term) = strip(
-            &parts[i - 1],
-            &["搜索一下", "搜一下", "搜索", "搜", "找一下", "查找", "找"],
-        ) else {
-            continue;
-        };
-        let target = term.trim_matches(['《', '》']);
-        if !refers_to_search(&parts[i], target) {
-            continue;
-        }
-        if matches!(target, "" | "一首歌" | "它" | "这首歌" | "一首音乐")
-            || has(term, &["搜索结果", "第一首", "结果里"])
-        {
-            return Err(invalid("unclear_play_target"));
-        }
-        let play = format!("播放{term}");
-        if steps.len() == parts.len() && matches!(steps[i - 1], Search { .. }) {
-            match steps[i] {
-                Play { .. } => {
-                    steps.remove(i - 1);
-                }
-                Resume {} => {
-                    steps.remove(i);
-                }
-                _ => return Err(invalid("unclear_play_target")),
+    match number {
+        "一百" => Some(100),
+        _ => {
+            if let Some((tens, units)) = number.split_once('十') {
+                let high = if tens.is_empty() { 1 } else { digit(tens)? };
+                let low = if units.is_empty() { 0 } else { digit(units)? };
+                Some(high * 10 + low)
+            } else {
+                digit(number)
             }
         }
-        parts[i - 1] = play;
-        parts.remove(i);
-        log::info!("chat combined=search_then_play");
     }
-    Ok(())
 }
 
-// Only cross-check explicit amounts. Leave free-form amounts to the model.
-fn volume_amount(part: &str) -> Option<usize> {
-    if let Some((before, _)) = part.rsplit_once('成') {
-        let digit = before.trim_end().chars().last()?;
-        return "零一二三四五六七八九十"
-            .chars()
-            .position(|d| d == digit)
-            .or_else(|| digit.to_digit(10).map(|d| d as usize))
-            .map(|d| d * 10);
+fn volume_amount(part: &str) -> Option<u32> {
+    let part = without_tone(part);
+    if let Some(before) = part.strip_suffix('成') {
+        return trailing_number(before)?.checked_mul(10);
     }
-    let mut digits = part
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty());
-    let target = digits.next()?.parse().ok()?;
-    digits.next().is_none().then_some(target)
+    trailing_number(part.trim_end_matches(['%', '％']))
+}
+
+fn seek_seconds(part: &str) -> Option<u32> {
+    let part = without_tone(part).trim_end_matches(['秒', '钟']);
+    if let Some((before, after)) = part.split_once(['分', ':', '：']) {
+        let minutes = trailing_number(before)?;
+        let seconds = match after.trim().trim_start_matches('钟') {
+            "" => 0,
+            "半" => 30,
+            text => trailing_number(text)?,
+        };
+        minutes.checked_mul(60)?.checked_add(seconds)
+    } else {
+        trailing_number(part)
+    }
+}
+
+fn status_question(part: &str) -> bool {
+    has(
+        part,
+        &[
+            "播放", "歌", "唱", "进度", "音量", "声音", "静音", "收藏", "暂停",
+        ],
+    ) && (has(
+        part,
+        &["什么", "哪首", "谁在唱", "谁唱", "多少", "是不是", "还是"],
+    ) || has(part, &["了吗", "了嘛", "状态吗"])
+        || part.ends_with("了没有"))
 }
 
 fn matches_step(part: &str, step: &MusicAction) -> Option<bool> {
+    // Even a single proposed action must be grounded outside a quoted name.
+    // Keep the brackets so a playback request still has a visible object.
+    let masked;
+    let part = if part.contains(['《', '“']) {
+        masked = command_context(part, &[]);
+        masked.as_str()
+    } else {
+        part
+    };
     let track = strip(part, &["切换到", "切到", "切换", "播放", "切", "放"]).unwrap_or(part);
-    Some(if track.starts_with("下一首") {
+    Some(if matches!(step, Status {}) && status_question(part) {
+        true
+    } else if track.starts_with("下一首") {
         matches!(step, Next {})
     } else if track.starts_with("上一首") {
         matches!(step, Previous {})
     } else if part.starts_with("暂停") {
         matches!(step, Pause {})
-    } else if part.starts_with("继续") {
+    } else if part.starts_with("继续")
+        || matches!(
+            without_tone(part),
+            "播放" | "播放一下" | "开始播放" | "播放音乐" | "播放当前歌曲" | "放歌" | "放音乐"
+        )
+    {
         matches!(step, Resume {})
     } else if part.starts_with("收藏")
         || part.starts_with("取消收藏")
         || (part.starts_with('把') && part.contains("收藏") && !part.contains("播放"))
     {
-        matches!(step, Collect { enabled } if *enabled != part.contains("取消收藏"))
+        matches!(step, Collect { enabled } if *enabled != part.contains("取消"))
     } else if part.starts_with("静音") || part.starts_with("取消静音") {
         matches!(step, Mute { enabled } if *enabled == part.starts_with("静音"))
-    } else if part.starts_with("跳到") || part.starts_with("跳转") {
-        matches!(step, Seek { .. })
+    } else if strip(part, &["跳到", "跳转", "拖到", "快进", "快退", "把进度"]).is_some()
+    {
+        (!has(part, &["快进", "快退"]) || part.contains('到'))
+            && matches!(step, Seek { seconds } if seek_seconds(part).is_none_or(|v| v == *seconds))
     } else if part.starts_with("告诉我") || part.starts_with("查询") {
         matches!(step, Status {})
     } else if direct_title(part).is_some() {
         matches!(step, Play { .. } | Search { .. })
-    } else if strip(part, &["搜", "找", "只搜", "仅搜"]).is_some() {
+    } else if search_term(part).is_some() {
         matches!(step, Search { .. } | Play { .. })
-    } else if (part.contains("音量") && has(part, &["调", "设", "提高", "降低", "到"]))
+    } else if (has(part, &["音量", "声音"])
+        && has(
+            part,
+            &[
+                "调", "设", "提高", "降低", "到", "大点", "小点", "大一", "小一",
+            ],
+        ))
         || strip(
             part,
             &["调大", "调小", "调高", "调低", "调到", "降低", "提高"],
@@ -444,69 +341,70 @@ fn matches_step(part: &str, step: &MusicAction) -> Option<bool> {
         let Volume { mode, percent } = step else {
             return Some(false);
         };
-        let mode_ok = if has(part, &["到", "设为"]) {
+        let mode_ok = if has(part, &["到", "设为", "调至", "调成"]) {
             matches!(mode, VolumeMode::Set)
-        } else if has(part, &["调大", "调高", "提高", "增大"]) {
+        } else if has(part, &["调大", "调高", "提高", "增大", "大点", "大一"]) {
             matches!(mode, VolumeMode::Increase)
-        } else if has(part, &["调小", "调低", "降低", "减小"]) {
+        } else if has(part, &["调小", "调低", "降低", "减小", "小点", "小一"]) {
             matches!(mode, VolumeMode::Decrease)
         } else {
             true
         };
-        mode_ok && volume_amount(part).is_none_or(|v| v == usize::from(*percent))
+        mode_ok && volume_amount(part).is_none_or(|v| v == u32::from(*percent))
     } else {
         return None;
     })
 }
 
-// When there are fewer boundaries than steps, check for action cues without
-// trying to force another split. Repeated actions need separate evidence.
-fn mentions(part: &str, step: &MusicAction) -> bool {
-    match step {
-        Play { name, .. } => part
-            .to_lowercase()
-            .contains(&name.trim_matches(['《', '》']).to_lowercase()),
-        Search { .. } => has(part, &["搜", "查找", "找一下"]),
-        Next {} => has(part, &["下一首", "下首", "切歌", "换首", "换一首"]),
-        Previous {} => has(part, &["上一首", "上首"]),
-        Pause {} => has(part, &["暂停", "停一下", "停掉", "停下"]),
-        Resume {} => has(part, &["继续", "恢复播放", "接着放"]),
-        Volume { .. } => has(
-            part,
-            &[
-                "音量", "声音", "调大", "调小", "调高", "调低", "大声", "小声",
-            ],
-        ),
-        Mute { .. } => part.contains("静音"),
-        Seek { .. } => has(part, &["进度", "跳", "快进", "快退", "拖到"]),
-        Collect { .. } => has(part, &["收藏", "喜欢", "红心"]),
-        Status {} => has(
-            part,
-            &["告诉我", "什么", "多少", "谁", "查询", "状态", "哪首"],
-        ),
-    }
+fn cue(part: &str, step: &MusicAction) -> Option<usize> {
+    let words: &[&str] = match step {
+        Play { .. } => &["放", "播", "想听", "要听", "来一首", "点一首", "来听"],
+        Search { .. } => &["搜", "查找", "找一下"],
+        Next {} => &["下一首", "下首", "切歌", "换首", "换一首"],
+        Previous {} => &["上一首", "上首"],
+        Pause {} => &["暂停", "停一下", "停掉", "停下"],
+        Resume {} => &["继续", "恢复播放", "接着放"],
+        Volume { .. } => &[
+            "音量", "声音", "调大", "调小", "调高", "调低", "调到", "降低", "提高", "大声", "小声",
+        ],
+        Mute { .. } => &["取消静音", "静音"],
+        Seek { .. } => &["进度", "跳", "快进", "快退", "拖到"],
+        Collect { .. } => &["取消收藏", "收藏", "加入喜欢", "点喜欢", "红心"],
+        Status {} => &["告诉我", "什么", "多少", "谁", "查询", "状态", "哪首"],
+    };
+    words.iter().filter_map(|w| part.find(w)).min()
 }
 
-fn check_compact(question: &str, steps: &[MusicAction]) -> Result<(), Error> {
-    if has(
-        question,
-        &[
-            "只搜", "仅搜", "别放", "别播", "不要", "不用", "不想", "不播", "别再",
-        ],
-    ) {
-        return Err(invalid("negated"));
-    }
-    for (i, step) in steps.iter().enumerate() {
-        if !mentions(question, step)
-            || steps[..i]
-                .iter()
-                .any(|prev| std::mem::discriminant(prev) == std::mem::discriminant(step))
-        {
-            return Err(invalid("extra_action"));
+fn mentions(part: &str, step: &MusicAction) -> bool {
+    let context = command_context(part, std::slice::from_ref(step));
+    cue(&context, step).is_some()
+        && match step {
+            Play { name, .. } => title_key(part).contains(&title_key(name)),
+            Mute { enabled } | Collect { enabled } => *enabled != context.contains("取消"),
+            _ => true,
         }
+}
+
+// When ASR omitted separators, locate the model's actions in the utterance
+// and validate each span just like a punctuated command. Never let missing
+// punctuation bypass direction, amount, title or order checks.
+fn compact_parts(parts: &[String], steps: &[MusicAction]) -> Result<Vec<String>, Error> {
+    let text = parts.join("，");
+    let commands = command_context(&text, steps);
+    let mut positions = steps
+        .iter()
+        .map(|step| cue(&commands, step).ok_or_else(|| invalid("extra_action")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if positions.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(invalid("step_order"));
     }
+    positions[0] = 0;
+    positions.push(text.len());
     log::info!("chat plan alignment=model_compact");
-    Ok(())
+    Ok(positions
+        .windows(2)
+        .map(|pair| clean(&text[pair[0]..pair[1]]).to_owned())
+        .collect())
 }
 
 // Repair a shuffled response only if each spoken step has a unique partner.
@@ -516,7 +414,7 @@ fn order(parts: &[String], steps: &mut [MusicAction]) -> Result<(), Error> {
     if parts
         .iter()
         .zip(steps.iter())
-        .all(|(part, step)| matches_step(part, step) != Some(false))
+        .all(|(part, step)| matches_step(part, step).unwrap_or_else(|| mentions(part, step)))
     {
         return Ok(());
     }
@@ -540,42 +438,136 @@ fn order(parts: &[String], steps: &mut [MusicAction]) -> Result<(), Error> {
     Ok(())
 }
 
+// Keep byte offsets intact so compact_parts can split the original text
+// without treating “暂停” in a title as a separate pause command.
+fn command_context(clause: &str, steps: &[MusicAction]) -> String {
+    let mut context = String::with_capacity(clause.len());
+    let mut rest = clause;
+    while let Some((prefix, tail)) = rest.split_once(['《', '“']) {
+        let Some((title, suffix)) = tail.split_once(['》', '”']) else {
+            break;
+        };
+        context.push_str(prefix);
+        context.push('《');
+        context.extend(std::iter::repeat_n(' ', title.len()));
+        context.push('》');
+        rest = suffix;
+    }
+    context.push_str(rest);
+    if context.contains('《') {
+        return context;
+    }
+    let target = direct_title(clause)
+        .map(|(title, _)| title)
+        .or_else(|| search_term(clause));
+    if let Some(target) = target {
+        for step in steps {
+            let name = match step {
+                Play { name, .. } => name,
+                Search { keywords } => keywords,
+                _ => continue,
+            }
+            .trim();
+            if !name.is_empty()
+                && target.contains(name)
+                && let Some(i) = context.find(name)
+                && i > 0
+            {
+                context.replace_range(i..i + name.len(), &" ".repeat(name.len()));
+            }
+        }
+    }
+    context
+}
+
+fn blocked(clause: &str, steps: &[MusicAction]) -> bool {
+    let context = command_context(clause, steps);
+    let p = context.as_str();
+    let conditional = strip(
+        p,
+        &[
+            "如果", "假如", "假设", "要是", "等我", "等到", "等会", "等下",
+        ],
+    )
+    .is_some();
+    let question = status_question(p);
+    // A final per-step check below binds a question to Status even when a
+    // longer plan also contains explicit player changes in other clauses.
+    let read_only = question && steps.iter().any(|s| matches!(s, Status {}));
+    let discussion = (!read_only
+        && (question
+            || clause.starts_with('“')
+            || strip(p, &["正在播放", "谁在", "我说", "我刚", "你以前"]).is_some()
+            || has(
+                p,
+                &[
+                    "怎么",
+                    "为什么",
+                    "如何",
+                    "教我",
+                    "解释",
+                    "什么意思",
+                    "我想知道",
+                    "收费吗",
+                    "是不是",
+                ],
+            )))
+        || p.contains("刚才");
+    let scheduled = has(p, &["分钟后", "秒后", "小时后", "定时", "过一会", "等一会"])
+        || p.split_once('点').is_some_and(|(before, after)| {
+            // "调低一点音量" is a relative adjustment, not one o'clock.
+            !after.is_empty()
+                && trailing_number(before).is_some_and(|hour| {
+                    hour <= 24
+                        && (hour != 1
+                            || before == "一"
+                            || before.ends_with('1')
+                            || has(
+                                before,
+                                &["今天", "明天", "早上", "下午", "晚上", "中午", "凌晨"],
+                            ))
+                })
+        });
+    // A positive search may end with "不要播放". align() still requires a
+    // search tool for that clause. Never use this exception to permit a play.
+    let search = search_term(p).is_some() && matches!(steps.last(), Some(Search { .. }));
+    let negated = !search
+        && !read_only
+        && (p.starts_with(['不', '别', '没'])
+            || has(p, &["不要", "不想", "不用", "不需要", "不是", "没", "别"])
+            || has(p, &["不播", "不放", "不收藏", "不静音", "不暂停", "不继续"]));
+    conditional || discussion || scheduled || negated
+}
+
 pub fn prepare(question: &str, mut steps: Vec<MusicAction>) -> Result<Vec<MusicAction>, Error> {
     if !(1..=MAX_STEPS).contains(&steps.len()) {
         return Err(invalid("call_count"));
     }
     let mut parts = clauses(question);
-    if parts.is_empty()
-        || parts.iter().any(|p| {
-            strip(
-                p,
-                &[
-                    "如果",
-                    "假如",
-                    "假设",
-                    "不要",
-                    "不用",
-                    "别",
-                    "不想",
-                    "不需要",
-                    "怎么",
-                    "为什么",
-                    "“",
-                ],
-            )
-            .is_some()
-                || has(p, &["分钟后", "秒后", "小时后", "定时", "过一会", "等一会"])
-        })
-    {
+    if matches!(steps.as_slice(), [Status {}]) && question.contains("刚才") {
+        return Err(invalid("history_unavailable"));
+    }
+    if parts.is_empty() || parts.iter().any(|p| blocked(p, &steps)) {
         return Err(invalid("negated"));
     }
     let fragments = parts.len();
+    // The object can precede the verb: "明天你好这首歌，帮我播放一下".
+    // Only join a literal title from a model play call, not a second action.
+    if let [Play { name, .. }] = steps.as_slice()
+        && let [object, command] = parts.as_slice()
+        && same_title(object.strip_suffix("这首歌").unwrap_or(object), name)
+        && refers_to_search(command, name)
+    {
+        parts = vec![format!("播放{object}")];
+    }
     // Don't give an introductory greeting or player name an action slot.
     // Keep explicit actions even when the model has omitted them.
     if parts.len() > 1 {
         parts.retain(|p| {
             matches_step(p, &steps[0]).is_some()
                 || steps.iter().any(|step| mentions(p, step))
+                || search_term(p).is_some()
+                || refers_to_search(p, "")
                 || (p.contains("播放") && !p.ends_with("播放器"))
                 || has(
                     p,
@@ -604,56 +596,25 @@ pub fn prepare(question: &str, mut steps: Vec<MusicAction>) -> Result<Vec<MusicA
         parts.len(),
         steps.len()
     );
-    if parts.len() == steps.len() {
-        order(&parts, &mut steps)?;
-        for (part, step) in parts.iter().zip(&mut steps) {
-            align(part, step)?;
-        }
-    } else if parts.len() > steps.len() {
+    if parts.len() > steps.len() {
         return Err(invalid("missing_action"));
-    } else if steps.len() == 1 {
-        align(clean(question), &mut steps[0])?;
-    } else {
-        check_compact(question, &steps)?;
+    }
+    if parts.len() < steps.len() {
+        parts = compact_parts(&parts, &steps)?;
+    }
+    order(&parts, &mut steps)?;
+    for (part, step) in parts.iter().zip(&mut steps) {
+        song::align(part, step)?;
+        // Search-only permission must not survive a conversion to playback.
+        if blocked(part, std::slice::from_ref(step)) {
+            return Err(invalid("negated"));
+        }
     }
     let mut played = false;
     let total = steps.len();
     for (i, step) in steps.iter_mut().enumerate() {
-        if let Play {
-            name,
-            singer,
-            album,
-        } = step
-        {
-            let spoken = if parts.len() == total && total > 1 {
-                parts[i].as_str()
-            } else {
-                question
-            };
-            // LX adds singer to the actual search query. Don't turn a guessed
-            // artist into a filter when only the song name was requested.
-            let normalized = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
-            let text = normalized(spoken);
-            if !singer.is_empty()
-                && !text.contains(&normalized(singer))
-                && text.contains(&normalized(name))
-                && !has(
-                    spoken,
-                    &[
-                        "日本", "日语", "日文", "韩国", "韩语", "英文", "英语", "粤语", "国语",
-                        "唱的", "版本", "原唱", "翻唱",
-                    ],
-                )
-            {
-                singer.clear();
-                log::info!("chat corrected=omit_inferred_singer step={}", i + 1);
-            }
-            if !album.is_empty() && !text.contains(&normalized(album)) && !spoken.contains("专辑")
-            {
-                album.clear();
-                log::info!("chat corrected=omit_inferred_album step={}", i + 1);
-            }
-        }
+        let spoken = if total > 1 { &parts[i] } else { question };
+        song::remove_unspoken_filters(step, spoken, i + 1);
         validate(step)?;
         // The scheme cannot confirm a search page or a queue insertion.
         // Never run a dependent command against an unrelated current track.

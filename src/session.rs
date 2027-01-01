@@ -4,6 +4,7 @@ use cpal::{
     SampleFormat as F,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use dictapet_rust::tools::{MusicAction, VolumeMode};
 use dictapet_rust::{Error, chat, resample_mono, transcribe, validate_capture, wav_bytes};
 use std::{
     io::{Read, Write},
@@ -177,7 +178,9 @@ pub enum Event {
     Processing,
     Thinking,
     Music(usize, usize, &'static str),
-    Answer(String),
+    // A player failure can still be read aloud. Keep its outcome separate
+    // from whether synthesis and audio playback succeed.
+    Answer(Result<String, String>),
     Speaking,
     Authenticated(bool),
     Done(Result<String, String>),
@@ -354,6 +357,53 @@ async fn record(
     Ok(wav)
 }
 
+// Only the local error bubble receives the transcript and the proposed actions.
+// Never include them in the spoken failure message or ordinary logs.
+fn music_steps(steps: &[MusicAction]) -> String {
+    steps
+        .iter()
+        .map(|step| match step {
+            MusicAction::Play { name, singer, .. } if !singer.is_empty() => {
+                format!("播放{singer}的《{name}》")
+            }
+            MusicAction::Play { name, .. } => format!("播放《{name}》"),
+            MusicAction::Search { keywords } => format!("搜索「{keywords}」"),
+            MusicAction::Seek { seconds } => format!("跳到第{seconds}秒"),
+            MusicAction::Volume { mode, percent } => {
+                let direction = match mode {
+                    VolumeMode::Set => "调到",
+                    VolumeMode::Increase => "调高",
+                    VolumeMode::Decrease => "调低",
+                };
+                format!("音量{direction}{percent}%")
+            }
+            _ => step.label().to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+fn music_issue(reason: &str, question: &str, source: &str, actions: &str) -> String {
+    let mut words = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((i, _)) = words.char_indices().nth(96) {
+        words.truncate(i);
+        words.push('…');
+    }
+    format!("{reason}\r\n听到「{words}」\r\n{source}「{actions}」")
+}
+
+fn music_feedback(
+    result: Result<String, String>,
+    question: &str,
+    actions: &str,
+) -> (chat::Reply, Result<String, String>) {
+    let spoken = chat::Reply::feedback(result.as_deref().unwrap_or_else(|e| e));
+    let display = result
+        .map(|text| text.chars().filter(|c| !c.is_control()).collect())
+        .map_err(|reason| music_issue(&reason, question, "本机计划", actions));
+    (spoken, display)
+}
+
 async fn run(
     demo: bool,
     tx: &mpsc::Sender<Event>,
@@ -369,7 +419,8 @@ async fn run(
             tx.send(Event::Thinking).map_err(|_| STOPPED)?;
             tokio::time::sleep(Duration::from_millis(400)).await;
             let reply = String::from("你好！本次离线演示结束后，麦克风会保持关闭。");
-            tx.send(Event::Answer(reply.clone())).map_err(|_| STOPPED)?;
+            tx.send(Event::Answer(Ok(reply.clone())))
+                .map_err(|_| STOPPED)?;
             tx.send(Event::Speaking).map_err(|_| STOPPED)?;
             tokio::time::sleep(Duration::from_millis(1200)).await;
             return Ok(reply);
@@ -415,34 +466,38 @@ async fn run(
     )
     .await
     .map_err(|e| on_error("chat", e))?;
-    let reply = match answer {
-        chat::Answer::Text(reply) => reply,
+    let (reply, outcome) = match answer {
+        chat::Answer::Text(reply) => {
+            let outcome = Ok(reply.text().to_owned());
+            (reply, outcome)
+        }
         chat::Answer::Music(steps) => {
+            tx.send(Event::Music(1, 1, "核对指令"))
+                .map_err(|_| STOPPED)?;
             if trace {
                 diagnostics::detail("model", &steps, &key);
             }
-            let plan =
-                dictapet_rust::tools::prepare(&question, steps).map_err(|e| on_error("plan", e))?;
+            let proposed = music_steps(&steps);
+            let plan = dictapet_rust::tools::prepare(&question, steps)
+                .map_err(|e| music_issue(&on_error("plan", e), &question, "模型建议", &proposed))?;
             if trace {
                 diagnostics::detail("plan", &plan, &key);
             }
+            let actions = music_steps(&plan);
             let result = lxmusic::execute(plan, prefs.tools, cancel, |i, n, label| {
                 let _ = tx.send(Event::Music(i, n, label));
             })
             .await
-            .unwrap_or_else(|reason| {
-                log::warn!("music failed reason={reason}");
-                reason.to_owned()
-            });
-            let reply = chat::Reply::feedback(&result);
+            .inspect_err(|reason| log::warn!("music failed reason={reason}"));
+            let (reply, result) = music_feedback(result, &question, &actions);
             if !prefs.tools.speak {
                 log::info!("tts skipped reason=music_feedback_disabled");
-                return Ok(reply.text().to_owned());
+                return result;
             }
-            reply
+            (reply, result)
         }
     };
-    tx.send(Event::Answer(reply.text().to_owned()))
+    tx.send(Event::Answer(outcome.clone()))
         .map_err(|_| STOPPED)?;
     tokio::task::yield_now().await;
     let pcm = chat::synthesize(&key, &reply, prefs.voice)
@@ -458,5 +513,33 @@ async fn run(
         .await
         .inspect_err(|_| log::warn!("playback failed"))?;
     log::info!("playback completed");
-    Ok(reply.text().to_owned())
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn music_errors_keep_diagnostics_local_and_success_keeps_the_full_display() {
+        let actions = music_steps(&[
+            MusicAction::Play {
+                name: "明天你好".into(),
+                singer: "牛奶咖啡".into(),
+                album: String::new(),
+            },
+            MusicAction::Collect { enabled: true },
+        ]);
+        assert_eq!(actions, "播放牛奶咖啡的《明天你好》 → 收藏");
+        let question = "帮我搜一下\r\n明天你好然后播放并收藏";
+        let (spoken, display) = music_feedback(Err("洛雪未切换歌曲。".into()), question, &actions);
+        assert_eq!(spoken.text(), "洛雪未切换歌曲。");
+        let error = display.unwrap_err();
+        assert!(error.contains("听到「帮我搜一下 明天你好然后播放并收藏」"));
+        assert!(error.contains(&actions));
+        let feedback = format!("{}，已收藏。", "歌名".repeat(30));
+        let (spoken, display) = music_feedback(Ok(feedback.clone()), question, &actions);
+        assert_eq!(display.unwrap(), feedback);
+        assert_eq!(spoken.text().chars().count(), 50);
+    }
 }

@@ -1,7 +1,7 @@
 //! Local LX Music adapter. No account, API key, model output URL or system volume.
 use dictapet_rust::{
     Error,
-    tools::{MusicAction, Preferences, Recording, VolumeMode},
+    tools::{MusicAction, Preferences, Recording, VolumeMode, same_title},
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -66,19 +66,24 @@ impl Status {
             let a = normalized(a);
             !a.is_empty() && a == normalized(b)
         };
-        let name_ok = same(name, &self.name);
+        let name_ok = same_title(name, &self.name);
         let singer_ok = singer.is_empty() || same(singer, &self.singer);
         let album_ok = album.is_empty() || same(album, &self.album_name);
+        let target = name_ok && singer_ok && album_ok;
         log::info!(
             "lx check_play name_match={name_ok} singer_match={singer_ok} album_match={album_ok}"
         );
         match self.status {
-            State::Error => PlayCheck::PlayerError,
-            State::Playing if name_ok && singer_ok && album_ok => PlayCheck::Confirmed,
-            State::Playing if name_ok => PlayCheck::DifferentVersion,
+            State::Error if target => PlayCheck::PlayerError,
+            // The previous song can still be reporting an error while LX
+            // searches. Do not abort a new request on that stale error.
+            State::Error => PlayCheck::OtherError,
+            State::Playing if target && self.duration > 0.0 => PlayCheck::Confirmed,
+            State::Playing if target => PlayCheck::Idle,
+            State::Playing | State::Paused if name_ok && !target => PlayCheck::DifferentVersion,
             State::Playing => PlayCheck::OtherPlaying,
             State::Paused if !name_ok && !self.name.trim().is_empty() => PlayCheck::OtherPaused,
-            State::Paused if name_ok && singer_ok && album_ok => PlayCheck::TargetPaused,
+            State::Paused if target => PlayCheck::TargetPaused,
             _ => PlayCheck::Idle,
         }
     }
@@ -138,18 +143,21 @@ enum PlayCheck {
     TargetPaused,
     Idle,
     PlayerError,
+    OtherError,
     NoResponse,
 }
 
 impl PlayCheck {
-    fn failure(self) -> &'static str {
+    fn failure(self, has_filter: bool) -> &'static str {
         match self {
             Self::Confirmed => unreachable!(),
             Self::OtherPlaying => "洛雪正在播放其他歌曲，未确认目标歌曲。",
             Self::DifferentVersion => "歌名一致，但歌手或专辑不符，请核对版本。",
+            Self::OtherPaused if has_filter => "原曲仍暂停。请核对歌手和专辑，也可以试试只报歌名。",
             Self::OtherPaused => "点歌未成功，洛雪没有切到目标歌曲，原曲仍暂停。",
             Self::TargetPaused => "已找到目标歌曲，但洛雪处于暂停状态。",
             Self::PlayerError => "洛雪报告播放错误，请检查这首歌的音源。",
+            Self::OtherError => "洛雪仍报告其他歌曲出错，未确认目标歌曲。",
             Self::Idle => "洛雪没有开始播放，请检查播放器状态。",
             Self::NoResponse => "无法读取洛雪状态，请检查开放 API 和端口。",
         }
@@ -433,7 +441,7 @@ pub async fn execute(
     prefs: Preferences,
     cancel: &watch::Sender<()>,
     progress: impl FnMut(usize, usize, &'static str),
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     run_plan(steps, prefs, cancel, progress, open).await
 }
 
@@ -443,13 +451,13 @@ async fn run_plan(
     cancel: &watch::Sender<()>,
     mut progress: impl FnMut(usize, usize, &'static str),
     launch: Launch,
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     if !prefs.allows_music() || cancel.is_closed() {
-        return Err(CANCELLED);
+        return Err(CANCELLED.into());
     }
     let total = steps.len();
     if !(1..=dictapet_rust::tools::MAX_STEPS).contains(&total) {
-        return Err(REJECTED);
+        return Err(REJECTED.into());
     }
     log::info!(
         "lx execute steps={total} port={} auto_launch={} speak={}",
@@ -465,7 +473,7 @@ async fn run_plan(
     for (index, action) in steps.into_iter().enumerate() {
         tokio::task::yield_now().await;
         if cancel.is_closed() {
-            return Err(CANCELLED);
+            return Err(CANCELLED.into());
         }
         let number = index + 1;
         if matches!(action, MusicAction::Status {}) {
@@ -487,7 +495,7 @@ async fn run_plan(
             )
             .await;
         if cancel.is_closed() {
-            return Err(CANCELLED);
+            return Err(CANCELLED.into());
         }
         match result {
             Ok(text) => {
@@ -497,14 +505,14 @@ async fn run_plan(
             Err(reason) => {
                 log::warn!("lx stopped step={number}/{total} completed={index} reason={reason}");
                 if total == 1 {
-                    return Err(reason);
+                    return Err(reason.to_owned());
                 }
                 let skipped = if number < total {
                     "后续未执行。"
                 } else {
                     ""
                 };
-                return Ok(format!(
+                return Err(format!(
                     "第{number}步{label}未确认，已完成{index}步。{skipped}{reason}"
                 ));
             }
@@ -635,8 +643,9 @@ impl Player {
                     }
                 }
                 // Search only displays a page. /play would start the old song.
-                log::warn!("lx play unconfirmed reason={last:?}");
-                return Err(last.failure());
+                let has_filter = !singer.is_empty() || !album.is_empty();
+                log::warn!("lx play unconfirmed reason={last:?} has_filter={has_filter}");
+                return Err(last.failure(has_filter));
             }
             return Ok("已向洛雪发送搜索请求。".into());
         }
@@ -706,6 +715,10 @@ impl Player {
                 }
                 if track_specific || matches!(control, Control::Next | Control::Previous) {
                     *previous_track = Some(after);
+                } else if previous_track.is_none() && !before.name.trim().is_empty() {
+                    // Volume and mute do not select a new track. A subsequent
+                    // "collect it" still refers to the one we started with.
+                    *previous_track = Some(before);
                 }
                 return Ok(text);
             }
@@ -825,6 +838,32 @@ mod tests {
         panic!("unexpected launch")
     }
 
+    #[test]
+    fn windows_uri_preserves_one_json_payload_without_launching_lx() {
+        let action = Play {
+            name: "明天，你好 & = ? # % \"".into(),
+            singer: "A/B".into(),
+            album: String::new(),
+        };
+        let (route, data) = scheme(&action, false).unwrap();
+        let url = scheme_url(route, &data);
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+        let canonical = Uri::CreateUri(&url.into()).and_then(|uri| uri.AbsoluteUri());
+        unsafe { RoUninitialize() };
+        let uri = canonical.unwrap().to_string();
+        let encoded = uri
+            .strip_prefix("lxmusic://music/searchPlay?data=")
+            .unwrap();
+        assert!(!encoded.contains(['&', '=', '?', '#']));
+        let decoded = percent_encoding::percent_decode_str(encoded)
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&decoded).unwrap(),
+            data
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires a running desktop LX, changes the visible search"]
     async fn live_search_page() {
@@ -877,7 +916,7 @@ mod tests {
         let result = async {
             let muted = player.status().await?;
             if !muted.mute || !before.same_track(&muted) || !matches!(muted.status, State::Paused) {
-                return Err("state changed");
+                return Err(String::from("state changed"));
             }
             let mut steps = 0;
             let reply = run_plan(
@@ -927,7 +966,7 @@ mod tests {
         steps: Vec<MusicAction>,
         script: Vec<(&'static str, String)>,
         launch: Launch,
-    ) -> (String, Vec<&'static str>) {
+    ) -> (Result<String, String>, Vec<&'static str>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let prefs = Preferences {
             enabled: true,
@@ -969,7 +1008,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        (result.unwrap(), labels)
+        (result, labels)
     }
 
     #[tokio::test]
@@ -1004,8 +1043,59 @@ mod tests {
             },
         )
         .await;
+        let reply = reply.unwrap();
         assert_eq!(labels, ["调音量", "点歌", "收藏"]);
         assert_eq!(reply, "洛雪音量已设为30%。正在播放群青。已收藏当前歌曲。");
+    }
+
+    #[tokio::test]
+    async fn search_then_play_confirms_punctuation_before_collecting() {
+        let plan = dictapet_rust::tools::prepare(
+            "帮我搜索明天你好然后播放，再收藏",
+            vec![song("明天你好"), Collect { enabled: true }],
+        )
+        .unwrap();
+        let (reply, labels) = simulate(
+            plan,
+            vec![
+                state("上一首", 30, false),
+                state("明天，你好", 30, false),
+                state("明天，你好", 30, false),
+                ("collect", "OK".into()),
+                state("明天，你好", 30, true),
+            ],
+            |action, queue| {
+                let (route, data) = scheme(action, queue)?;
+                assert_eq!(route, "searchPlay");
+                assert_eq!(data, json!({"name":"明天你好","playLater":false}));
+                Ok(())
+            },
+        )
+        .await;
+        let reply = reply.unwrap();
+        assert_eq!(labels, ["点歌", "收藏"]);
+        assert!(reply.contains("正在播放明天，你好") && reply.contains("已收藏"));
+    }
+
+    #[test]
+    fn punctuation_only_differences_do_not_erase_versions_or_artists() {
+        let mut status: crate::lxmusic::Status =
+            serde_json::from_str(&state("明天，你好", 30, false).1).unwrap();
+        assert_eq!(status.check_play("明天你好", "", ""), PlayCheck::Confirmed);
+        assert_eq!(
+            status.check_play("明天, 你好", "其他", ""),
+            PlayCheck::DifferentVersion
+        );
+        assert_eq!(
+            status.check_play("明天你好", "", "其他"),
+            PlayCheck::DifferentVersion
+        );
+        assert_eq!(status.check_play("明天", "", ""), PlayCheck::OtherPlaying);
+        status.name = "明天你好 (Live)".into();
+        assert_eq!(
+            status.check_play("明天你好", "", ""),
+            PlayCheck::OtherPlaying
+        );
     }
 
     #[tokio::test]
@@ -1032,6 +1122,7 @@ mod tests {
             no_launch,
         )
         .await;
+        let reply = reply.unwrap();
         assert!(reply.ends_with("55%。"));
     }
 
@@ -1043,6 +1134,7 @@ mod tests {
                 script.extend((0..3).map(|_| state("A", 30, false)));
             }
             let (reply, labels) = simulate(vec![Pause {}, song("群青")], script, no_launch).await;
+            let reply = reply.unwrap_err();
             assert_eq!(labels, ["暂停"]);
             assert!(reply.contains("第1步暂停未确认") && reply.contains("后续未执行"));
         }
@@ -1059,6 +1151,7 @@ mod tests {
             },
         )
         .await;
+        let reply = reply.unwrap_err();
         assert_eq!(labels, ["点歌"]);
         assert!(reply.contains("未确认目标歌曲") && reply.contains("后续未执行"));
         assert!(reply.chars().count() <= 50);
@@ -1083,6 +1176,7 @@ mod tests {
             Ok(())
         })
         .await;
+        let reply = reply.unwrap_err();
         assert_eq!(SENT.load(Ordering::SeqCst), 1);
         assert_eq!(labels, ["点歌"]);
         assert!(
@@ -1133,6 +1227,7 @@ mod tests {
             no_launch,
         )
         .await;
+        let reply = reply.unwrap();
         assert_eq!(labels, ["查询", "调音量"]);
         assert!(
             reply.contains("歌曲名称示例") && reply.contains("30%") && reply.contains("yoasobi")
@@ -1151,8 +1246,56 @@ mod tests {
             |_, _| Ok(()),
         )
         .await;
+        let reply = reply.unwrap_err();
         assert_eq!(labels, ["点歌", "收藏"]);
         assert!(reply.contains("已完成1步") && reply.contains("曲目已变化"));
+    }
+
+    #[tokio::test]
+    async fn track_change_during_volume_never_collects_the_replacement() {
+        let (reply, labels) = simulate(
+            vec![
+                Volume {
+                    mode: VolumeMode::Set,
+                    percent: 30,
+                },
+                Collect { enabled: true },
+            ],
+            vec![
+                state("A", 50, false),
+                ("volume?volume=30", "OK".into()),
+                state("B", 30, false),
+                state("B", 30, false),
+            ],
+            no_launch,
+        )
+        .await;
+        let reply = reply.unwrap_err();
+        assert_eq!(labels, ["调音量", "收藏"]);
+        assert!(reply.contains("已完成1步") && reply.contains("曲目已变化"));
+    }
+
+    #[tokio::test]
+    async fn stale_error_and_loading_state_do_not_end_the_new_song_request() {
+        let (path, old) = state("A", 30, false);
+        let (_, new) = state("B", 30, false);
+        let (reply, labels) = simulate(
+            vec![song("B"), Collect { enabled: true }],
+            vec![
+                (path, old.clone()),
+                (path, old.replace("playing", "error")),
+                (path, new.replace("\"duration\":180", "\"duration\":0")),
+                (path, new.clone()),
+                (path, new),
+                ("collect", "OK".into()),
+                state("B", 30, true),
+            ],
+            |_, _| Ok(()),
+        )
+        .await;
+        let reply = reply.unwrap();
+        assert_eq!(labels, ["点歌", "收藏"]);
+        assert!(reply.contains("正在播放B") && reply.contains("已收藏"));
     }
 
     #[tokio::test]
@@ -1167,6 +1310,7 @@ mod tests {
             },
         )
         .await;
+        let reply = reply.unwrap();
         assert_eq!(labels, ["点歌", "排队"]);
         assert!(reply.contains("排队请求"));
     }
@@ -1182,13 +1326,13 @@ mod tests {
         let progress = |_, _, _| panic!("unexpected step");
         assert_eq!(
             run_plan(vec![song("A")], prefs, &cancel, progress, no_launch).await,
-            Err(CANCELLED)
+            Err(CANCELLED.into())
         );
         prefs.enabled = true;
         drop(receiver);
         assert_eq!(
             run_plan(vec![song("A")], prefs, &cancel, progress, no_launch).await,
-            Err(CANCELLED)
+            Err(CANCELLED.into())
         );
     }
 }

@@ -301,6 +301,53 @@ mod tests {
     }
 
     #[test]
+    fn transcribed_request_round_trips_through_the_music_tool_boundary() {
+        use tools::MusicAction::*;
+        let prefs = tools::Preferences {
+            enabled: true,
+            lxmusic: true,
+            ..Default::default()
+        };
+        for (question, tool, arguments) in [
+            (
+                "帮我搜索明天你好然后播放",
+                "play",
+                json!({"name": "明天你好"}),
+            ),
+            (
+                "帮我搜一下明天你好，搜到之后放给我听，然后收藏这首歌。",
+                "sequence",
+                json!({"steps": [{"play":{"name":"明天你好"}},{"collect":{"enabled":true}}]}),
+            ),
+        ] {
+            let transcript =
+                crate::parse_response(json!({"text": question}).to_string().as_bytes()).unwrap();
+            let body = question_body(&transcript, DEFAULT_PROMPT, "", prefs);
+            assert_eq!(
+                body["messages"][1],
+                json!({"role":"user","content": question})
+            );
+            assert_eq!(body["tool_choice"], "auto");
+            let response = json!({"choices":[{"finish_reason":"tool_calls",
+                "message":{"role":"assistant","tool_calls":[{"type":"function","id":"call_1",
+                    "function":{"name":tool,"arguments":arguments.to_string()}}]}}]});
+            let Answer::Music(steps) =
+                Answer::parse(response.to_string().as_bytes(), true).unwrap()
+            else {
+                panic!("expected a tool call");
+            };
+            let plan = tools::prepare(&transcript, steps).unwrap();
+            assert!(matches!(&plan[0], Play { name, singer, album }
+                if name == "明天你好" && singer.is_empty() && album.is_empty()));
+            if tool == "play" {
+                assert_eq!(plan.len(), 1);
+            } else {
+                assert!(matches!(&plan[1..], [Collect { enabled: true }]));
+            }
+        }
+    }
+
+    #[test]
     fn style_only_goes_to_chat_and_voice_only_to_synthesis() {
         let body = question_body("早上好", DEFAULT_PROMPT, "有点幽默", Default::default());
         assert_eq!(body["messages"].as_array().unwrap().len(), 2);

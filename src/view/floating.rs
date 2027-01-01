@@ -302,17 +302,21 @@ pub enum Feedback {
     Failed,
     Demo,
     Error,
+    MusicError,
     OcrError,
     Rejected,
 }
 impl Feedback {
     pub fn error(self) -> bool {
-        matches!(self, Self::Error | Self::OcrError | Self::Rejected)
+        matches!(
+            self,
+            Self::Error | Self::MusicError | Self::OcrError | Self::Rejected
+        )
     }
     pub fn pet(self) -> Pet {
         match self {
             Self::Rejected => Pet::CheckKey,
-            Self::Error | Self::OcrError => Pet::Retry,
+            Self::Error | Self::MusicError | Self::OcrError => Pet::Retry,
             _ => Pet::Complete,
         }
     }
@@ -326,6 +330,7 @@ impl Feedback {
             Self::Failed => ("复制失败，请重试", WARN),
             Self::Demo => ("离线演示不会改写剪贴板", SECONDARY),
             Self::Error => ("点击桌宠可重新录音", WARN),
+            Self::MusicError => ("请核对播放器状态后再试", WARN),
             Self::OcrError => ("点击桌宠可重新选择识别内容", WARN),
             Self::Rejected => ("点击桌宠打开设置，检查 API Key", WARN),
         }
@@ -429,7 +434,9 @@ impl Layout {
             c.left(
                 [53, y + 26, w - 112],
                 if chat.is_some() {
-                    if err {
+                    if state == Feedback::MusicError {
+                        "音乐操作未完成"
+                    } else if err {
                         "语音聊天失败"
                     } else {
                         "语音聊天"
